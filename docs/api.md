@@ -43,7 +43,7 @@
 
 | キー | 値 |
 |---|---|
-| `state` | `listening` (聞き取り中) / `loading` (モデルの読み込み・取得中) / `off` (`VOICE=0`) / `nomic` (マイクが無い・開けない) / `nomodel` (モデルが無く取得もできない) / `elsewhere` (もっと新しい接続がある。この接続には `cmd` を送らない) |
+| `state` | `listening` (聞き取り中) / `loading` (モデルの読み込み・取得中) / `off` (`VOICE=0`) / `nomic` (マイクが無い・開けない) / `denied` (macOS がマイクの使用を許可していない) / `nomodel` (モデルが無く取得もできない) / `elsewhere` (もっと新しい接続がある。この接続には `cmd` を送らない) |
 | `level` | マイクの音量 0〜1 (-60〜-10 dBFS を dB で直線に対応) |
 | `cmd` | `mode` / `single` / `multi` / `appraise` / `close` / `quit` |
 | `word` | 表示用の聞き取った言葉 (例: `モード変更`、`単体鑑定`、`に`) |

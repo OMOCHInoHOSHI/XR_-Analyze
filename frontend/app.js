@@ -225,8 +225,43 @@ function requestExplain(label, name) {
 // 説明ウィンドウに鑑定文が出たら、それを声(サーバ側 /speak → say)で読み上げる。
 // 音声はあくまで補助機能なので、失敗しても説明文の表示には一切影響させない
 // (取得失敗のtoastも出さない。表示さえできれば鑑定としては成立するため)。
-let speakAudio = null;   // 再生中の Audio
 let speakSeq = 0;        // 遅れて届いた音声を捨てるための世代番号(窓を閉じた/対象が変わった後の再生を防ぐ)
+
+// 読み上げは 1 つの <audio> を使い回す。ブラウザ (特に Safari) は、操作 (キー・クリック)
+// の最中に一度鳴らした要素にだけ、後から操作なしで鳴らすこと (声で「鑑定」と言った
+// ときなど) を許す。そこで最初の操作のときに無音を鳴らして、この要素を解禁しておく
+// (理由: docs/adr/0049-speech-autoplay-unlock.md)。
+const speakEl = new Audio();
+let speakUrl = null;          // 今 speakEl に載せている音声の URL (解放用)
+let speakUnlocked = false;    // 一度でも鳴らせた (以後は操作なしでも鳴る)
+let speakBlocked = false;     // 自動再生を拒否されて、鳴らせずに待っている読み上げがある
+const SILENT_WAV = "data:audio/wav;base64,UklGRsQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+function releaseSpeakUrl() {
+  if (speakUrl) {
+    URL.revokeObjectURL(speakUrl);
+    speakUrl = null;
+  }
+}
+// 最後まで鳴り終えた分はその場で解放する。途中で止めた分は stopSpeak が始末する。
+speakEl.addEventListener("ended", releaseSpeakUrl);
+
+function markSpeakUnlocked() {
+  speakUnlocked = true;
+  speakBlocked = false;
+  window.removeEventListener("keydown", unlockSpeak, true);
+  window.removeEventListener("pointerdown", unlockSpeak, true);
+}
+
+// 最初のキー・クリックで speakEl を解禁する。止められて待っている読み上げがあれば、
+// 無音の代わりにそれを鳴らす (止められた報せを見てクリックすれば、その場で聞ける)。
+function unlockSpeak() {
+  if (speakUnlocked) return;
+  if (!speakBlocked) speakEl.src = SILENT_WAV;
+  speakEl.play().then(markSpeakUnlocked, () => {});
+}
+window.addEventListener("keydown", unlockSpeak, true);
+window.addEventListener("pointerdown", unlockSpeak, true);
 
 // 音声を取りに行っている間だけ「読み上げ準備中…」を出す。声が鳴るまで数秒かかる
 // ことがあり(docs/adr/0027-speech-prefetch-during-generation.md)、無表示だと
@@ -237,12 +272,10 @@ function setSpeakWait(on) {
 
 function stopSpeak() {
   speakSeq++;
+  speakBlocked = false;
   setSpeakWait(false);
-  if (speakAudio) {
-    speakAudio.pause();
-    URL.revokeObjectURL(speakAudio.src);
-    speakAudio = null;
-  }
+  speakEl.pause();
+  releaseSpeakUrl();
 }
 
 function speak(label, text) {
@@ -258,11 +291,15 @@ function speak(label, text) {
     .then((blob) => {
       if (seq !== speakSeq) return;   // 待つ間に窓が閉じた/対象が変わった
       setSpeakWait(false);
-      const a = new Audio(URL.createObjectURL(blob));
-      // 最後まで鳴り終えた分はその場で解放する。途中で止めた分は stopSpeak が始末する。
-      a.addEventListener("ended", () => URL.revokeObjectURL(a.src));
-      speakAudio = a;
-      a.play().catch(() => {});   // 自動再生が拒否されても黙って諦める
+      releaseSpeakUrl();
+      speakUrl = URL.createObjectURL(blob);
+      speakEl.src = speakUrl;
+      speakEl.play().then(markSpeakUnlocked, (err) => {
+        // 自動再生の拒否だけは黙らずに報せる。聞こえない理由が利用者に分からないため
+        if (seq !== speakSeq || err.name !== "NotAllowedError") return;
+        speakBlocked = true;
+        toast("読み上げがブラウザに止められました ── 画面を1回クリックすると鳴ります", 5000);
+      });
     })
     .catch(() => {
       if (seq === speakSeq) setSpeakWait(false);   // 読み上げの失敗は鑑定の表示に影響させない
@@ -1013,7 +1050,7 @@ const waveCtx = pWave.getContext("2d");
 // 「聞き取り中」以外のときに、波形の右へ出す短い文字。
 const VOICE_NOTE = {
   off: "無効", loading: "準備中", nomic: "マイク無し", nomodel: "モデル未取得",
-  elsewhere: "別のタブで使用中", disconnected: "未接続",
+  denied: "マイク許可なし", elsewhere: "別のタブで使用中", disconnected: "未接続",
 };
 const WAVE_W = 132, WAVE_H = 24;   // #p-wave の CSS の大きさ
 const WAVE_SPIKES = 9;             // 中央で振れる頂点の数

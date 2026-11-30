@@ -129,6 +129,24 @@ if [ -n "$missing" ]; then
     echo ""
 fi
 
+# マイクの許可。ダブルクリックで起動すると、macOS はマイクの許可をターミナル (起動に
+# 使ったアプリ) の許可で判定する。拒否されていてもマイクは開けて無音が届くだけなので、
+# 音声コマンドが黙って効かなくなる。起動する前にここで知らせる
+# (理由: docs/adr/0048-mic-permission.md)。VOICE=0 (音声コマンドを使わない) なら見ない。
+if [ "${VOICE:-1}" != "0" ]; then
+    MIC="$(cd "$ROOT" && "$PY" -c 'from backend.voice import mic_permission; print(mic_permission())' 2>/dev/null)"
+    if [ "$MIC" = "denied" ]; then
+        yellow "[check] マイクの使用が許可されていません。このままでは音声コマンドが効きません。"
+        echo   "        システム設定 → プライバシーとセキュリティ → マイク で「ターミナル」"
+        echo   "        (起動に使ったアプリ) をオンにして、XRAnalyze.command を起動し直してください。"
+        echo ""
+    elif [ "$MIC" = "undetermined" ]; then
+        echo   "[check] 起動のあと、macOS がターミナルのマイクの使用の許可を求めてきたら、"
+        echo   "        「許可」を押してください (音声コマンドに使います)。"
+        echo ""
+    fi
+fi
+
 # --- 6. 起動 ---
 # Windows と同じ入口 (packaging/launcher.py) を使う。ログ (XRAnalyze.log) と、エラー時に
 # Enter を待ってから閉じる動作もそちらが受け持つ。
