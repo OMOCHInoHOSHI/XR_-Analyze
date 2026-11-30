@@ -222,10 +222,16 @@ function requestExplain(label, name) {
 }
 
 // --- 鑑定文の読み上げ ---------------------------------------------------------
-// 説明ウィンドウに鑑定文が出たら、それを声(サーバ側 /speak → say)で読み上げる。
+// 説明ウィンドウに鑑定文が出たら、それを声で読み上げる (合成はサーバの /speak)。
 // 音声はあくまで補助機能なので、失敗しても説明文の表示には一切影響させない
 // (取得失敗のtoastも出さない。表示さえできれば鑑定としては成立するため)。
 let speakSeq = 0;        // 遅れて届いた音声を捨てるための世代番号(窓を閉じた/対象が変わった後の再生を防ぐ)
+
+// 画面をこの PC で開いているときは、サーバに PC のスピーカーで鳴らさせる (/speak/play)。
+// ブラウザの自動再生の制限を受けないので、声だけで鑑定しても鳴る。別の機器から開いた
+// ときと、サーバで鳴らせない環境 (501) と分かった後は、ブラウザで鳴らす
+// (理由: docs/adr/0051-server-side-speech-playback.md)。
+let speakOnServer = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
 
 // 読み上げは 1 つの <audio> を使い回す。ブラウザ (特に Safari) は、操作 (キー・クリック)
 // の最中に一度鳴らした要素にだけ、後から操作なしで鳴らすこと (声で「鑑定」と言った
@@ -270,7 +276,8 @@ function setSpeakWait(on) {
   eWait.style.display = on ? "block" : "none";
 }
 
-function stopSpeak() {
+// 画面側の読み上げの状態だけを片付ける。
+function resetSpeak() {
   speakSeq++;
   speakBlocked = false;
   setSpeakWait(false);
@@ -278,10 +285,41 @@ function stopSpeak() {
   releaseSpeakUrl();
 }
 
+function stopSpeak() {
+  resetSpeak();
+  if (speakOnServer) fetch("/speak/stop", { method: "POST" }).catch(() => {});
+}
+
 function speak(label, text) {
-  stopSpeak();
+  // サーバで鳴っている前の読み上げは、/speak/play が止めて差し替える。ここで
+  // /speak/stop を送ると、後から届いて新しい読み上げまで止めてしまうことがある。
+  resetSpeak();
   const seq = speakSeq;
   setSpeakWait(true);
+  if (!speakOnServer) {
+    speakInBrowser(label, text, seq);
+    return;
+  }
+  fetch("/speak/play", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label, text }),
+  })
+    .then((r) => {
+      if (r.status === 501) {   // この環境ではサーバで鳴らせない。以後はブラウザで鳴らす
+        speakOnServer = false;
+        if (seq === speakSeq) speakInBrowser(label, text, seq);
+        return;
+      }
+      if (seq === speakSeq) setSpeakWait(false);
+    })
+    .catch(() => {
+      if (seq === speakSeq) setSpeakWait(false);
+    });
+}
+
+// ブラウザで鳴らす (別の機器から開いたとき)。音声を取ってきて speakEl で鳴らす。
+function speakInBrowser(label, text, seq) {
   fetch("/speak", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

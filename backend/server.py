@@ -43,7 +43,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import calib_store, config, devices, models, speak_cache, startup, tts, voice
+from . import calib_store, config, devices, models, playback, speak_cache, startup, tts, voice
 # モジュール名を明示的に別名にするのは、下の /explain ハンドラ関数名が
 # `explain` で、モジュール名とかぶるため(ハンドラ定義でグローバルの
 # `explain` がハンドラ関数自身に上書きされてしまう)。
@@ -100,6 +100,7 @@ async def lifespan(app: FastAPI):
     finally:
         _startup.cancel()
         _voice.stop()
+        _player.stop()
         if pipeline is not None:
             pipeline.stop()
 
@@ -572,10 +573,52 @@ class SpeakRequest(BaseModel):
     text: str
 
 
+# 読み上げをこの PC のスピーカーで鳴らす係 (理由: docs/adr/0051-server-side-speech-playback.md)。
+_player = playback.Player()
+
+
 @app.post("/speak")
 def speak(req: SpeakRequest):
     """
-    鑑定文を読み上げた音声(WAV)を返す(フロントの説明ウィンドウ用)。
+    鑑定文を読み上げた音声(WAV)を返す。別の機器から画面を開いているときは、画面側で
+    これを鳴らす (この PC で開いているときは /speak/play でサーバが鳴らす)。
+    """
+    return Response(content=_speech_audio(req), media_type="audio/wav")
+
+
+@app.post("/speak/play")
+def speak_play(req: SpeakRequest, request: Request):
+    """
+    鑑定文の読み上げを、この PC のスピーカーで鳴らす (画面をこの PC で開いているとき用)。
+    ブラウザの自動再生の制限を受けないので、声だけで鑑定しても鳴る。
+
+    鳴らし始めたら {"played": true} を返す。音声を用意している間に /speak/stop か次の
+    /speak/play が来ていたら、鳴らさずに {"played": false} を返す。鳴らす手段が無い
+    環境では 501 を返す (画面はブラウザで鳴らす方へ切り替える)。
+    """
+    _require_loopback(request, "この PC からだけ鳴らせます")
+    if not _player.available:
+        raise HTTPException(status_code=501, detail="この環境ではサーバで鳴らせません")
+    token = _player.begin()
+    data = _speech_audio(req)
+    try:
+        played = _player.play(data, token)
+    except (playback.PlaybackUnavailable, OSError) as e:  # OSError: afplay を起動できない等
+        raise HTTPException(status_code=501, detail=f"サーバで鳴らせません: {e}") from e
+    return {"played": played}
+
+
+@app.post("/speak/stop")
+def speak_stop(request: Request):
+    """サーバで鳴らしている読み上げを止める (用意中のものも鳴らさない)。"""
+    _require_loopback(request, "この PC からだけ止められます")
+    _player.stop()
+    return {"status": "ok"}
+
+
+def _speech_audio(req: SpeakRequest) -> bytes:
+    """
+    鑑定文を読み上げた音声(WAV)を用意する (/speak と /speak/play の共通部分)。
 
     合成は VOICEVOX ENGINE / macOS の say コマンドで行う(実装: backend/tts.py)。
     /explain のストリーミング中に文ごとの先読み合成(_speak_jobs)が進んでいれば
@@ -592,14 +635,14 @@ def speak(req: SpeakRequest):
         cached = _speak_cache.get(req.label)
         if cached is not None:
             _speak_cache.move_to_end(req.label)
-            return Response(content=cached, media_type="audio/wav")
+            return cached
 
     disk_cached = speak_cache.load(req.label, req.text)
     if disk_cached is not None:
         with _speak_lock:
             _speak_cache[req.label] = disk_cached
             _trim_speak_cache()
-        return Response(content=disk_cached, media_type="audio/wav")
+        return disk_cached
 
     with _speak_lock:
         job = _speak_jobs.get(req.label)
@@ -611,7 +654,7 @@ def speak(req: SpeakRequest):
             cached = _speak_cache.get(req.label)
             if cached is not None:
                 _speak_cache.move_to_end(req.label)
-                return Response(content=cached, media_type="audio/wav")
+                return cached
 
     # 先読みが無かった/間に合わなかった場合の退避路: その場で同期合成する。
     text = req.text.strip()
@@ -625,7 +668,7 @@ def speak(req: SpeakRequest):
         _speak_cache[req.label] = data
         _trim_speak_cache()
     speak_cache.store(req.label, text, data)
-    return Response(content=data, media_type="audio/wav")
+    return data
 
 
 @app.websocket("/ws")
@@ -708,6 +751,13 @@ async def ws_voice(ws: WebSocket):
 _LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
 
 
+def _require_loopback(request: Request, detail: str) -> None:
+    """この PC (ループバック) からの要求でなければ 403 にする。"""
+    host = request.client.host if request.client else ""
+    if host not in _LOOPBACK:
+        raise HTTPException(status_code=403, detail=detail)
+
+
 def _request_shutdown() -> None:
     """Ctrl+C と同じ手順で止める (理由: docs/adr/0032-prompt-shutdown.md)。"""
     print("[XR Analyze] 終了の指示を受けました")
@@ -722,9 +772,7 @@ async def shutdown(request: Request, background: BackgroundTasks):
     アプリを終了する (音声コマンドの「終了」)。応答を返してから止め始める。
     ブラウザのタブはページの側から閉じられないため、画面の後始末はフロントが行う。
     """
-    host = request.client.host if request.client else ""
-    if host not in _LOOPBACK:
-        raise HTTPException(status_code=403, detail="この PC からだけ終了できます")
+    _require_loopback(request, "この PC からだけ終了できます")
     background.add_task(_request_shutdown)
     return {"status": "ok"}
 
