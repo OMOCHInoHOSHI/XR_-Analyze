@@ -19,6 +19,9 @@ macOS でも同じくらい簡単に起動したい。
   macOS x86_64 / Python 3.13 で依存一式を解決すると、torch が見つからず解決できない
   (2026-11-30、`uv pip compile --python-platform x86_64-apple-darwin` で確認)。
   Apple シリコン (aarch64) では torch・vosk 0.3.44・sounddevice・pyobjc を含めて解決できる。
+- **opencv-python の最新版 (5.1.0.95) は、Mac 用の wheel が macOS 15 以降向けしか無い。**
+  sdist はあるので、macOS 14 以前では uv も pip も古い版の wheel に下がらず、最新版を
+  ソースからビルドしようとする (数十分。Xcode のコマンドラインツールが要る)。
 - インターネットから落とした ZIP を展開したファイルには、macOS の隔離属性
   (com.apple.quarantine) が付き、初回の実行で Gatekeeper の確認が出る。
 - 鑑定文の生成 (Ollama) と読み上げ (VOICEVOX) は別のアプリで、起動していないと
@@ -37,7 +40,9 @@ macOS でも同じくらい簡単に起動したい。
   4. `packaging/launcher.py` (Windows と同じ入口) で起動し、ブラウザで起動画面を開く。
 - 取得したものは `~/Library/Application Support/XRAnalyze/` に置く。
 - **Apple シリコン専用**にする。Intel Mac では理由を出して止める。
-- uv が入れた Python に、`SSL_CERT_FILE` で certifi の証明書を使わせる。
+- `backend/requirements.txt` に `--only-binary opencv-python` を書き、OpenCV はビルド済みの
+  wheel だけを使わせる。
+- uv が入れた Python に、念のため `SSL_CERT_FILE` で certifi の証明書を使わせる。
 - `.gitattributes` で `*.command` と `*.sh` を LF に固定し、git に実行の印 (100755) を付ける。
 
 ## 理由
@@ -60,23 +65,39 @@ macOS でも同じくらい簡単に起動したい。
   出せる。確かめ先は Ollama が `GET /api/version`、VOICEVOX が `GET /version`。
   `OLLAMA_URL` / `VOICEVOX_URL` を変えていればその値で確かめ、`TTS_BACKEND` が
   `voicevox` 以外なら VOICEVOX は確かめない。
-- **証明書**: uv が入れる Python (python-build-standalone) は macOS のキーチェーンを
-  読まない。python.org の Python で「Install Certificates.command」が要るのと同じ問題で、
-  音声モデル ([ADR-0045](0045-voice-commands.md)) のダウンロードが証明書の検証で
-  失敗しうる。certifi は依存 (requests 経由) に入っているので、その証明書を使わせる。
+- **OpenCV を wheel だけにする**: bootstrap.sh のコマンドではなく `requirements.txt` に書いた。
+  README の手順で自分で venv を作る場合 (pip) にも同じ問題が起きるため。pip も uv も
+  requirements ファイルのこの指定を読む。`--only-binary :all:` にしないのは、vosk が依存する
+  srt に sdist しか無いため。macOS 14 を対象にした解決で 5.0.0.93 (macOS 13 以降向けの wheel)、
+  macOS 12 で 4.10.0.84 が選ばれ、Windows と macOS 15 は今までどおり 5.1.0.95 のままになる
+  (2026-11-30、`uv pip compile` と `pip download` で確認)。
+- **証明書は念のため**: uv が入れる Python (python-build-standalone) は
+  `/private/etc/ssl/cert.pem` を見る作りで、macOS にはこのファイルがあるので、通常は
+  設定しなくても証明書の検証は通る (python.org の Python で「Install Certificates.command」が
+  要るのとは事情が違う)。ただし Mac の実機で確かめられていないので、音声モデル
+  ([ADR-0045](0045-voice-commands.md)) の取得 (標準ライブラリの urllib) も、検出モデルの取得
+  (requests = certifi) と同じ証明書にそろえておく。設定するのはインストールの後なので、
+  uv と curl には効かない。
+- **venv を作り直すときは記録も消す**: venv の中の python が動かないとき (中身の Python を
+  消した等) は venv ごと作り直す。そのとき導入済みの記録 (`installed.txt`) が残っていると
+  依存の導入が飛ばされるので、一緒に消す。
 - **bash 3.2 で書く**: macOS 標準の bash は 3.2 のまま。`set -u` のもとで引数の無い
   `"$@"` が未定義扱いで止まる不具合があるため `${1+"$@"}` と書く。
 
 ## 結果
 
 - clone した (または ZIP を展開した) フォルダの `XRAnalyze.command` をダブルクリックすれば
-  起動する。初回は依存の取得に 3〜10 分かかる。2 回目からはすぐ起動する。
+  起動する。初回はダウンロード約 300MB (展開後約 1GB) で数分かかる。2 回目からはすぐ起動する。
+- **引き受けた制約**: macOS 14 以前では OpenCV が 5.0 系 (macOS 12 なら 4.10) になり、
+  macOS 15 以降と版がそろわない。
 - **引き受けた制約**: Intel Mac では動かない。
 - **引き受けた制約**: ZIP から展開した場合は、初回に Gatekeeper の確認を通す必要がある。
   macOS 15 以降は右クリックの「開く」では通せず、システム設定から許可する
   ([mac.md](../mac.md) に手順)。
 - **引き受けた制約**: カメラとマイクの使用の許可は、起動に使ったターミナルのアプリに付く。
-- **確認の範囲**: 手元に Mac が無く、実機では試していない。確かめたのは次のとおり。
+- **確認の範囲**: 手元に Mac が無く、実機では試していない。別のレビュー (Opus) で、上の
+  OpenCV の問題、証明書の理由の誤り、venv を作り直したときの記録の残り、カメラの許可直後に
+  一覧に出ないことなどの指摘を受けて直した。確かめたのは次のとおり。
   - `bash -n` による文法の確認
   - uv の Apple シリコン用 tar.gz の中身 (`uv-aarch64-apple-darwin/uv` と `uvx`、どちらも実行可)
   - macOS aarch64 / x86_64 での依存の解決 (上記)
