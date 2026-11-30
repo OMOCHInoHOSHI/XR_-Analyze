@@ -44,6 +44,7 @@ def wait_for(cond, timeout: float = 5.0) -> bool:
         ("広域 鑑定", ("multi", "広域鑑定")),
         ("に", ("multi", "に")),
         ("鑑定", ("appraise", "鑑定")),
+        ("解除", ("release", "解除")),
         ("とじる", ("close", "とじる")),
         ("終了", ("quit", "終了")),
         ("  終了 ", ("quit", "終了")),

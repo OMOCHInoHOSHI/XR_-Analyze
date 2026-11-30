@@ -1078,10 +1078,12 @@ function runVoiceCommand(cmd) {
     endApp();
     return true;
   }
-  // 鑑定ウィンドウが開いている間は「とじる」だけ。キーで Enter/Esc しか効かないのと
-  // そろえる。読み上げの声をマイクが拾っても (鑑定文には「鑑定」がよく出る)、
-  // ここで止まるので誤動作しない。
+  // 鑑定ウィンドウが開いている間は「とじる」「解除」だけ。キーで Enter/Esc しか効かない
+  // のとそろえる。読み上げの声をマイクが拾っても (鑑定文には「鑑定」がよく出る)、
+  // ここで止まるので誤動作しない。「解除」はウィンドウごと固定を外す
+  // (理由: docs/adr/0050-voice-release-command.md)。
   if (explainOpen) {
+    if (cmd === "release") return voiceRelease();
     if (cmd !== "close") return false;
     closeExplain();
     toast("鑑定ウィンドウを閉じました");
@@ -1108,7 +1110,20 @@ function runVoiceCommand(cmd) {
     return true;
   }
   if (cmd === "appraise") return voiceAppraise();
+  if (cmd === "release") return voiceRelease();
   return false;
+}
+
+// 「解除」。Esc と同じく、固定 (矢印で選んだだけなら選択) を外して照準に戻る。
+// 固定が外れると鑑定ウィンドウも閉じる (clearSel)。
+function voiceRelease() {
+  if (calibMode) return false;
+  if (!sel) {
+    toast("固定していません");
+    return true;
+  }
+  onEscape();
+  return true;
 }
 
 // 「鑑定」。Enter と違い、固定中に言っても解除にはせず、照準が今狙っている対象へ
@@ -1177,7 +1192,7 @@ function drawWave() {
   waveLevel += (target - waveLevel) * (target > waveLevel ? 0.6 : 0.18);
 
   const note = !listening ? (VOICE_NOTE[voiceState] || "")
-    : explainOpen ? "とじる / 終了" : "";
+    : explainOpen ? "とじる / 解除 / 終了" : "";
   if (note !== vnoteText) { pVnote.textContent = note; vnoteText = note; }
 
   const w = WAVE_W, h = WAVE_H, mid = h / 2;
