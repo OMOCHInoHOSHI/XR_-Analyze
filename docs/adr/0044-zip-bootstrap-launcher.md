@@ -63,3 +63,23 @@ develop は「Windows へコピーしてそのまま使う」ためのブラン�
   (SmartScreen / 発行元の警告) が出ることがある。
 - ログ・調整値・キャッシュは ZIP を展開したフォルダ (リポジトリのルート) に置かれる。
   開発時と同じ置き場所 (`backend/paths.py` の DATA_DIR)。
+
+## 追記 (2026-11-30): 動かない venv は作り直し、導入済みの記録も消す
+
+初めは「`venv\Scripts\python.exe` があるか」だけを見て venv を作るか決めていた。次の場合に
+起動のたびに失敗し続けた ([ADR-0046](0046-mac-launcher.md) の macOS 版をレビューした際に、
+同じ作りだと分かった)。
+
+- 元にした Python (`%LOCALAPPDATA%\XRAnalyze\python\`) だけ消えた場合: `python.exe` は
+  残るので venv は作り直されず、壊れた python で起動して失敗する。
+- venv だけ消えた場合: venv は作り直されるが、導入済みの記録 (`installed.txt`) が
+  残っているので依存の導入が飛ばされ、起動で import に失敗する。案内 (「`%LOCALAPPDATA%\XRAnalyze`
+  を消す」) は準備の失敗時にしか出ないので、利用者には直し方が分からない。
+
+python を実際に動かして確かめ (`python -c "pass"`)、動かなければ venv を消して作り直し、
+導入済みの記録も消して依存を入れ直させるようにした。確かめに空の `-c ""` を使わないのは、
+Windows PowerShell 5.1 が空文字の引数を落とし、`python -c` だけになって必ず失敗するため
+(動く venv まで毎回作り直してしまう。この修正の試験で実際に起きた)。
+
+本物の uv で venv を作り、依存の導入だけを偽物にして、初回・2 回目 (何もしない)・
+元の Python を消した場合・venv の python.exe を消した場合・直った後の起動を確かめた。

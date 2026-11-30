@@ -43,6 +43,17 @@ function Get-FileHashText([string]$path) {
     return (Get-FileHash -Algorithm SHA256 $path).Hash
 }
 
+# venv の python が実際に動くか。python.exe があっても、元にした Python (UV_PYTHON_INSTALL_DIR)
+# を消していると起動できない。
+function Test-Python([string]$py) {
+    if (-not (Test-Path $py)) { return $false }
+    $ErrorActionPreference = "Continue"
+    # "pass" を渡す。空文字 ("") は Windows PowerShell 5.1 が引数ごと落とし、python -c だけに
+    # なって必ず失敗する (動く venv まで毎回作り直してしまう)
+    & $py -c "pass" *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
 try {
     New-Item -ItemType Directory -Force $Rt | Out-Null
 
@@ -59,8 +70,13 @@ try {
     }
 
     # --- 2. Python と venv ---
-    if (-not (Test-Path $Py)) {
+    # python が無い・動かないときは venv ごと作り直す。uv venv は既存のフォルダがあると
+    # 失敗するので先に消す。入れた依存も一緒に消えるので、導入済みの記録も消して、
+    # 下の 3. で入れ直させる (記録が残ると依存の導入が飛ばされ、起動で import に失敗する)。
+    if (-not (Test-Python $Py)) {
         Write-Host "[setup] Python 3.13 と仮想環境を用意しています..."
+        if (Test-Path $Venv) { Remove-Item -Recurse -Force $Venv }
+        if (Test-Path $Marker) { Remove-Item -Force $Marker }
         Invoke-Native $Uv @("venv", $Venv, "--python", "3.13", "--python-preference", "only-managed", "--quiet")
     }
 
