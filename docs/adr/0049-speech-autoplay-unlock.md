@@ -1,6 +1,6 @@
 # ADR-0049: 読み上げは 1 つの audio 要素を最初の操作で解禁して使い回し、止められたら報せる
 
-- ステータス: 承認済み
+- ステータス: 承認済み (画面をこの PC で開いたときの再生は [ADR-0051](0051-server-side-speech-playback.md) が置き換え。別の機器から開いたときは引き続きこの ADR)
 - 記録日: 2026-11-30
 - 関連: [ADR-0025](0025-inspector-voice-readout.md), [ADR-0045](0045-voice-commands.md), [ADR-0046](0046-mac-launcher.md)
 

@@ -66,6 +66,7 @@
 | [0048](0048-mic-permission.md) | macOS ではマイクの許可を開く前に確かめ、拒否されていれば画面とログで知らせる | `voice.py` / `packaging/bootstrap.sh` / `frontend/app.js` |
 | [0049](0049-speech-autoplay-unlock.md) | 読み上げは 1 つの audio 要素を最初の操作で解禁して使い回し、止められたら報せる | `frontend/app.js` |
 | [0050](0050-voice-release-command.md) | 声で固定を外す「解除」を足し、キーの Esc と同じ動きにする | `voice.py` / `frontend/app.js` |
+| [0051](0051-server-side-speech-playback.md) | 画面をこの PC で開いているときは、読み上げをサーバが PC のスピーカーで鳴らす | `playback.py` / `server.py` / `frontend/app.js` |
 
 > **0022 は欠番です。** 矢印の選び替えを「軸に沿った輪」にして端で一周させる決定を
 > 一度入れましたが、要求の読み違いだったため実装ごと取り消しました。経緯は
