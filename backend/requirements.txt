@@ -10,7 +10,7 @@ uvicorn[standard]>=0.29.0
 websockets>=12.0
 
 # 音声コマンド (docs/adr/0045-voice-commands.md)。日本語モデル (約50MB) は初回起動時に取得する
-vosk>=0.3.45            # ローカルの音声認識。認識する言葉を限定できる
+vosk>=0.3.44            # ローカルの音声認識。言葉を限定できる。0.3.45 は Mac 用 wheel が無いため 0.3.44 から許す
 sounddevice>=0.4.6      # マイクの取得 (PortAudio。Windows / macOS は wheel に同梱)
 
 # macOS only: カメラ名をOpenCVと同じ並び順で取得し、CAM_NAMEで正しく選択するため
