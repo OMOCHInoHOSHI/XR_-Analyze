@@ -2,6 +2,10 @@
 ultralytics>=8.2.0      # YOLO (object detection). Pulls in torch automatically.
 torchvision>=0.15       # NMS (batched_nms)。ultralytics も依存するが直接使うので明示
 opencv-python>=4.9.0    # Camera capture (UVC) + drawing
+# opencv-python はビルド済み (wheel) だけを使う。最新版の Mac 用 wheel は macOS 15 以降向けしか無く、
+# macOS 14 以前ではソースからのビルド (数十分・Xcode が要る) に進んでしまうため。この指定で、
+# その Mac 向けの wheel がある版 (macOS 14 なら 5.0 系) が選ばれる (docs/adr/0046-mac-launcher.md)
+--only-binary opencv-python
 numpy>=1.24
 
 # Server

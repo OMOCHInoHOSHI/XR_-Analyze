@@ -42,7 +42,8 @@ fail() {
 # --- 0. 対応する Mac か ---
 # Intel Mac 向けの torch は 2.2 系で止まっていて、Python 3.13 用が無い。
 # Rosetta でターミナルが動いていると uname -m は x86_64 を返すので、CPU そのものを見る。
-if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" != "1" ]; then
+# PATH に /usr/sbin が無い環境でも判定を誤らないよう、絶対パスで呼ぶ。
+if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" != "1" ]; then
     red "[setup] この Mac (Intel) では動きません。Apple シリコン (M1 以降) の Mac が必要です。"
     echo "[setup] 検出に使う torch が、Intel Mac 向けの新しい版を出していないためです。"
     read -r -p "Enter キーで閉じます" _
@@ -53,8 +54,8 @@ mkdir -p "$RT" || fail "$RT を作れません"
 
 # --- 1. uv ---
 if [ ! -x "$UV" ]; then
-    cyan "[setup] 初回の準備をします。Python と依存 (約 1GB) を取得するため、"
-    cyan "[setup] 回線によって 3〜10 分ほどかかります。2 回目からはすぐ起動します。"
+    cyan "[setup] 初回の準備をします。Python と依存 (ダウンロード約 300MB、展開後約 1GB) を"
+    cyan "[setup] 取得するため、回線によって数分かかります。2 回目からはすぐ起動します。"
     echo "[setup] uv $UV_VERSION を取得しています..."
     url="https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-aarch64-apple-darwin.tar.gz"
     tmp="$RT/uv-download"
@@ -68,8 +69,13 @@ if [ ! -x "$UV" ]; then
 fi
 
 # --- 2. Python と venv ---
-if [ ! -x "$PY" ]; then
+# python が無い・動かない (中身の Python を消した等) ときは、venv ごと作り直す。
+# uv venv は既存のフォルダがあると失敗するので先に消す。入れた依存も一緒に消えるので、
+# 導入済みの記録も消して、下の 3. で入れ直させる。
+if ! "$PY" -c "" > /dev/null 2>&1; then
     echo "[setup] Python 3.13 と仮想環境を用意しています..."
+    rm -rf "$VENV"
+    rm -f "$MARKER"
     "$UV" venv "$VENV" --python 3.13 --python-preference only-managed --quiet \
         || fail "Python 3.13 を用意できません"
 fi
@@ -80,7 +86,7 @@ REQ="$ROOT/backend/requirements.txt"
 want="mps $(shasum -a 256 "$REQ" | cut -d ' ' -f 1)"
 have="$(cat "$MARKER" 2>/dev/null)"
 if [ "$have" != "$want" ]; then
-    echo "[setup] torch を入れています (約 500MB)..."
+    echo "[setup] torch を入れています (約 150MB)..."
     "$UV" pip install --python "$PY" torch torchvision || fail "torch を入れられません"
     echo "[setup] そのほかの依存を入れています..."
     "$UV" pip install --python "$PY" -r "$REQ" || fail "依存を入れられません"
@@ -89,9 +95,10 @@ if [ "$have" != "$want" ]; then
 fi
 
 # --- 4. 証明書 ---
-# uv が入れる Python は macOS のキーチェーンを見ないため、HTTPS で証明書の検証に
-# 失敗することがある (音声モデル・検出モデルのダウンロード)。certifi の証明書を使わせる。
-# 利用者が自分で指定していれば、そちらを優先する。
+# 念のため、標準ライブラリの HTTPS (音声モデルの取得など) にも certifi の証明書を使わせる。
+# uv が入れる Python は /private/etc/ssl/cert.pem を見る作りで、通常はそのままでも通る。
+# ただし Mac の実機で確かめられていないので、検出モデルの取得 (requests = certifi) と
+# 同じ証明書にそろえておく。利用者が自分で指定していれば、そちらを優先する。
 if [ -z "${SSL_CERT_FILE:-}" ]; then
     cert="$("$PY" -c 'import certifi; print(certifi.where())' 2>/dev/null)"
     [ -n "$cert" ] && export SSL_CERT_FILE="$cert"
@@ -100,8 +107,11 @@ fi
 # --- 5. Ollama と VOICEVOX ---
 # どちらも別のアプリなので、ここでは起動しない。動いていなければ案内だけ出す。
 # 無くても検出と音声コマンドは動く (鑑定文・読み上げが出ないだけ)。
+# 末尾の / は落とす (サーバ側も rstrip("/") してから使う。付いたままだと //api/version になる)
 OLLAMA_URL="${OLLAMA_URL:-http://localhost:11434}"
+OLLAMA_URL="${OLLAMA_URL%/}"
 VOICEVOX_URL="${VOICEVOX_URL:-http://localhost:50021}"
+VOICEVOX_URL="${VOICEVOX_URL%/}"
 TTS="$(printf '%s' "${TTS_BACKEND:-voicevox}" | tr '[:upper:]' '[:lower:]')"
 missing=""
 if ! curl -fs -m 2 "$OLLAMA_URL/api/version" > /dev/null 2>&1; then
