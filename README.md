@@ -21,6 +21,7 @@ XR_ Analyze/
 ├── packaging/  Windows 向け exe の設定 (build_exe.ps1 で使う)
 ├── build_exe.ps1  exe のビルド (docs/windows.md)
 ├── XRAnalyze.bat  Windows でダブルクリックして起動 (docs/windows.md)
+├── XRAnalyze.command  macOS でダブルクリックして起動 (docs/mac.md)
 └── README.md
 ```
 
@@ -32,7 +33,13 @@ XR_ Analyze/
 構いません。exe の使い方・作り方と、Windows で GPU (CUDA) を使う
 venv の作り方は [docs/windows.md](docs/windows.md) を参照してください。
 
-Python 3.9+ を推奨。
+**macOS (Apple シリコン) では**、`git clone` するか Download ZIP を展開して、
+`XRAnalyze.command` をダブルクリックするだけで起動できます (初回だけ Python と依存を
+自動で取得します)。Ollama と VOICEVOX が起動していなければ、ターミナルに
+「起動してください」と案内が出ます。初回に出る確認 (Gatekeeper・カメラとマイクの許可) と
+置き場所は [docs/mac.md](docs/mac.md) を参照してください。
+
+自分で venv を作って起動する場合 (開発用) は次のとおりです。Python 3.9+ を推奨。
 
 ```bash
 cd "XR_ Analyze"
