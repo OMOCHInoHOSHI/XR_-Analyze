@@ -62,7 +62,7 @@ html, body { margin: 0; height: 100%; background: #000; color: #0f0;
 .p-msg { display: none; margin-top: 3px; opacity: .9; }
 .p-credit { margin-top: 3px; font-size: 11px; opacity: .55; letter-spacing: .05em; }
 /* 音声の行。波形は canvas に JS が --c の色で描く (理由: docs/adr/0045-voice-commands.md)。
-   右の短い文字は「とじる / 終了」「マイク無し」などの補足で、無ければ空。 */
+   右の短い文字は「とじる / 解除 / 終了」「マイク無し」などの補足で、無ければ空。 */
 .p-voice { display: flex; align-items: center; }
 #p-wave { width: 132px; height: 24px; display: block; }
 #p-vnote { margin-left: 8px; font-size: 11px; opacity: .7; letter-spacing: .04em;
