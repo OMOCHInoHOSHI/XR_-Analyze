@@ -21,13 +21,11 @@ def main() -> None:
 
     sp = system_profiler_names()
     if sp:
-        print("
---- 参考: system_profilerの並び (OpenCVと一致しない場合あり) ---")
+        print("\n--- 参考: system_profilerの並び (OpenCVと一致しない場合あり) ---")
         for i, n in enumerate(sp):
             print(f"  (sp){i}: {n}")
 
-    print("
-=== 各 index を実際に開いた結果 ===")
+    print("\n=== 各 index を実際に開いた結果 ===")
     found = probe_cameras(
         config.CAM_PROBE_MAX, config.CAM_WIDTH, config.CAM_HEIGHT, config.CAM_FOURCC
     )
@@ -37,14 +35,12 @@ def main() -> None:
         status = f"{c.width}x{c.height}" if c.readable else "開いたが読取失敗"
         print(f"  index {c.index}: {c.name or '(名前不明)'}  [{status}]")
 
-    print("
-=== 現在の設定で選ばれるカメラ ===")
+    print("\n=== 現在の設定で選ばれるカメラ ===")
     index, reason = select_camera_index(
         config.CAM_INDEX_ENV, config.CAM_NAME, config.CAM_INDEX
     )
     print(f"  -> index {index}  ({reason})")
-    print("
-確実に固定したい場合は、上の番号を CAM_INDEX に指定してください。")
+    print("\n確実に固定したい場合は、上の番号を CAM_INDEX に指定してください。")
     print('  例) CAM_INDEX=1 python3 -m backend.server')
     print("サーバの起動画面 (python3 -m backend.server) でも、同じ一覧から選べます。")
 
