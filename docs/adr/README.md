@@ -64,6 +64,7 @@
 | [0046](0046-mac-launcher.md) | macOS は XRAnalyze.command のダブルクリックで起動し、依存は初回に取得する | `XRAnalyze.command` / `packaging/bootstrap.sh` |
 | [0047](0047-avfoundation-index-order.md) | macOS のカメラ名は OpenCV と同じく uniqueID 順に並べる | `devices.py` |
 | [0048](0048-mic-permission.md) | macOS ではマイクの許可を開く前に確かめ、拒否されていれば画面とログで知らせる | `voice.py` / `packaging/bootstrap.sh` / `frontend/app.js` |
+| [0049](0049-speech-autoplay-unlock.md) | 読み上げは 1 つの audio 要素を最初の操作で解禁して使い回し、止められたら報せる | `frontend/app.js` |
 
 > **0022 は欠番です。** 矢印の選び替えを「軸に沿った輪」にして端で一周させる決定を
 > 一度入れましたが、要求の読み違いだったため実装ごと取り消しました。経緯は
