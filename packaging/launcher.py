@@ -77,7 +77,8 @@ def _setup_log():
 
 def _run() -> int:
     if not getattr(sys, "frozen", False):
-        # ソースから起動したとき (XRAnalyze.bat → bootstrap.ps1) は、スクリプトの
+        # ソースから起動したとき (XRAnalyze.bat → bootstrap.ps1、macOS は
+        # XRAnalyze.command → bootstrap.sh) は、スクリプトの
         # フォルダ (packaging/) しか import 先に入らないので、リポジトリのルートを足す
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     try:

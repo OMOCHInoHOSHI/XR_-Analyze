@@ -3,6 +3,10 @@
 *.bat text eol=crlf
 packaging/*.txt text eol=crlf
 
+# macOS の起動スクリプトは LF で持つ (CRLF だと bash が  を命令の一部と読んで動かない)
+*.command text eol=lf
+*.sh text eol=lf
+
 # Windows の core.autocrlf で改行変換されないよう、バイナリを明示する
 *.wav binary
 *.pt binary
