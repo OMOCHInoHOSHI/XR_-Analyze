@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -179,6 +180,24 @@ def test_probe_cameras_uses_names_and_thumbnails(monkeypatch):
     assert found[0].thumbnail and found[0].thumbnail[:2] == b"\xff\xd8"  # JPEG
     assert found[1].name == "Innomaker" and not found[1].readable
     assert all(c.released for c in caps.values()), "調べ終えたら放す"
+
+
+def test_avfoundation_names_follow_opencv_index_order(monkeypatch):
+    # OpenCV は Video + Muxed を uniqueID 順に並べて index を振る。実機では内蔵が先に
+    # 列挙されるが、外付けの uniqueID ("0x...") のほうが小さく index 0 になる。
+    def dev(name, uid):
+        return SimpleNamespace(localizedName=lambda: name, uniqueID=lambda: uid)
+
+    listed = {
+        "video": [dev("MacBook Air", "6C707041-0001"), dev("Innomaker", "0x114000")],
+        "muxed": [dev("Capture Card", "5A00")],
+    }
+    fake_av = SimpleNamespace(
+        AVMediaTypeVideo="video", AVMediaTypeMuxed="muxed",
+        AVCaptureDevice=SimpleNamespace(devicesWithMediaType_=lambda t: listed[t]),
+    )
+    monkeypatch.setitem(sys.modules, "AVFoundation", fake_av)
+    assert devices_mod._avfoundation_names() == ["Innomaker", "Capture Card", "MacBook Air"]
 
 
 def test_probe_cameras_without_names_scans_up_to_max(monkeypatch):

@@ -78,15 +78,21 @@ def _dshow_names() -> list[str]:
 
 def _avfoundation_names() -> list[str]:
     """
-    AVFoundation のデバイス順でカメラ名を返す。これは OpenCV CAP_AVFOUNDATION の
-    index と同じ並び。PyObjC が無い/失敗した場合は空リスト。
+    カメラ名を OpenCV CAP_AVFOUNDATION の index と同じ並びで返す。
+    PyObjC が無い/失敗した場合は空リスト。
+
+    OpenCV は Video と Muxed のデバイスを連結し、uniqueID の文字列順に並べ替えてから
+    index で選ぶ (cap_avfoundation_mac.mm の startCaptureDevice)。AVFoundation の列挙順
+    そのままでは内蔵と外付けが入れ替わることがあるので、同じ手順で並べる
+    (理由: docs/adr/0047-avfoundation-index-order.md)。
     """
     try:
         import AVFoundation  # type: ignore  # pyobjc-framework-AVFoundation
 
-        devices = AVFoundation.AVCaptureDevice.devicesWithMediaType_(
-            AVFoundation.AVMediaTypeVideo
-        )
+        AVCaptureDevice = AVFoundation.AVCaptureDevice
+        devices = list(AVCaptureDevice.devicesWithMediaType_(AVFoundation.AVMediaTypeVideo))
+        devices += list(AVCaptureDevice.devicesWithMediaType_(AVFoundation.AVMediaTypeMuxed))
+        devices.sort(key=lambda d: str(d.uniqueID()))
         return [str(d.localizedName()) for d in devices]
     except Exception:
         return []
