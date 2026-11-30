@@ -14,12 +14,16 @@
   出るため、前後に何か付いていたら捨てる。
 - vosk / sounddevice の import は使う直前に行う。入っていない・マイクが無い・
   モデルが取れない場合も、状態を報せるだけでアプリの起動は止めない。
+- macOS では、マイクを開く前に OS の許可を確かめる。拒否されていても開くこと自体は
+  でき、無音が届くだけなので、開いてしまうと「聞き取り中」のまま何も聞こえない
+  (理由: docs/adr/0048-mic-permission.md)。
 """
 from __future__ import annotations
 
 import collections
 import json
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -54,6 +58,7 @@ LOADING = "loading"    # モデルの読み込み・ダウンロード中
 LISTENING = "listening"
 NO_MIC = "nomic"       # マイクが無い / 開けない / sounddevice が無い
 NO_MODEL = "nomodel"   # モデルが無く取得もできない / vosk が無い
+DENIED = "denied"      # OS がマイクの使用を許可していない (macOS のプライバシー設定)
 
 # 音の大きさを 0〜1 にする範囲 (dBFS)。-60 以下は無音、-10 以上は振り切り。
 LEVEL_FLOOR_DB = -60.0
@@ -62,6 +67,9 @@ LEVEL_CEIL_DB = -10.0
 LEVEL_HZ = 30
 # マイクを開けなかったとき・切れたときに開き直す間隔 (秒)。
 MIC_RETRY_SEC = 3.0
+# macOS がマイクの使用の許可を確かめる画面を出したとき、答えを待つ長さ (秒)。過ぎたら
+# 「許可なし」と出し、あとは MIC_RETRY_SEC ごとに許可の状態だけを見直す。
+MIC_ASK_SEC = 30.0
 # 途中の認識結果 (partial) がこの秒数変わらなければ、発話が終わったとみなして確定させる。
 # Vosk 自身の区切り (endpoint) は、関係ない会話のあとだと 1 秒の無音でも区切らないことが
 # あり、続けて言ったコマンドが「[unk] いち」のように前の会話とつながって捨てられた。
@@ -156,6 +164,64 @@ def find_input_device(name: str) -> int | None:
     raise LookupError(f"MIC_NAME={name!r} に一致するマイクがありません")
 
 
+class MicDenied(Exception):
+    """OS がマイクの使用を許可していない。開いても無音しか届かないので、開かずに知らせる。"""
+
+
+# mic_permission() が返す値
+MIC_AUTHORIZED = "authorized"
+MIC_DENIED = "denied"              # 拒否されている (管理者の制限で変えられない場合も含む)
+MIC_UNDETERMINED = "undetermined"  # まだ一度も聞かれていない
+MIC_UNKNOWN = "unknown"            # 確かめられない (macOS 以外 / PyObjC が無い)
+
+_mic_asked = False  # この実行中に許可をもう求めたか (確認の画面を重ねて出さない)
+
+
+def mic_permission() -> str:
+    """
+    このプロセスがマイクを使ってよいかを OS に問い合わせる (macOS のみ)。
+
+    macOS は許可を、このプロセス自身ではなく起動に使ったアプリの単位で判定する。
+    XRAnalyze.command をダブルクリックしたならターミナルの許可で決まる。
+    """
+    if sys.platform != "darwin":
+        return MIC_UNKNOWN
+    try:
+        import AVFoundation  # type: ignore  # pyobjc-framework-AVFoundation
+
+        status = AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
+            AVFoundation.AVMediaTypeAudio
+        )
+    except Exception:
+        return MIC_UNKNOWN
+    # AVAuthorizationStatus: 0 未決定 / 1 制限 / 2 拒否 / 3 許可
+    return {0: MIC_UNDETERMINED, 1: MIC_DENIED, 2: MIC_DENIED, 3: MIC_AUTHORIZED}.get(
+        int(status), MIC_UNKNOWN
+    )
+
+
+def request_mic_permission(timeout: float | None = None) -> str:
+    """
+    まだ聞かれていなければ macOS に許可を確かめる画面を出させ、答えを待ってから
+    mic_permission() の結果を返す。画面を出すのはこの実行中に1回だけで、2回目からは
+    状態を見るだけ。答えが無いまま timeout (既定 MIC_ASK_SEC) 秒過ぎたら未決定のまま返す。
+    """
+    global _mic_asked
+    status = mic_permission()
+    if status != MIC_UNDETERMINED or _mic_asked:
+        return status
+    _mic_asked = True
+    import AVFoundation  # type: ignore
+
+    answered = threading.Event()
+    # 画面は OS が出すので、こちらに実行ループは要らない。答えは別のスレッドで返る
+    AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_(
+        AVFoundation.AVMediaTypeAudio, lambda granted: answered.set()
+    )
+    answered.wait(MIC_ASK_SEC if timeout is None else timeout)
+    return mic_permission()
+
+
 class VoiceListener:
     """
     マイクの音を読み続け、音の大きさと聞き取ったコマンドを溜める裏方のスレッド。
@@ -187,6 +253,7 @@ class VoiceListener:
         self._events: collections.deque[tuple[int, str, str]] = collections.deque(maxlen=32)
         self._partial = ""          # 直前の途中結果
         self._partial_since = 0.0   # その途中結果になった時刻
+        self._denied_note = ""      # 最後に出した「マイクが許可されていない」の案内
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -282,6 +349,14 @@ class VoiceListener:
                 _refresh_devices()   # 前回開けなかった: 後から挿したマイクを見えるようにする
             device = find_input_device(self.mic_name)
             stream, rate = self._open_audio(device, on_audio)
+        except MicDenied as e:
+            # 許可されるまで MIC_RETRY_SEC ごとに見直す。同じ案内は繰り返さない
+            if str(e) != self._denied_note:
+                print(f"[voice] {e}")
+                self._denied_note = str(e)
+            self.state = DENIED
+            self.level = 0.0
+            return
         except Exception as e:
             if self.state != NO_MIC:
                 print(f"[voice] マイクを開けません: {e}")
@@ -290,7 +365,11 @@ class VoiceListener:
             return
         recognizer = factory(rate)
         self.state = LISTENING
-        print(f"[voice] 聞き取りを始めました ({rate} Hz)")
+        self._denied_note = ""
+        # どのマイクを開いたかを残す。グラスなど別の入力が既定になっていると、声が
+        # ほとんど届かないのに「聞き取り中」に見えるため。
+        name = _input_name(device) if self._open_audio is _open_sounddevice else ""
+        print(f"[voice] 聞き取りを始めました ({name + ', ' if name else ''}{rate} Hz)")
         try:
             while not self._stop.is_set():
                 if not got.wait(0.5):
@@ -326,8 +405,32 @@ def _refresh_devices() -> None:
         pass
 
 
+def _input_name(device: int | None) -> str:
+    """入力デバイスの名前 (device が None なら OS の既定のマイク)。取れなければ空文字。"""
+    try:
+        import sounddevice as sd
+
+        return str(sd.query_devices(device, "input")["name"])
+    except Exception:
+        return ""
+
+
 def _open_sounddevice(device: int | None, on_audio: Callable[[bytes], None]):
-    """マイクを 16bit モノラルで開いて (ストリーム, サンプルレート) を返す。"""
+    """
+    マイクを 16bit モノラルで開いて (ストリーム, サンプルレート) を返す。
+    macOS で使用が許可されていなければ、開かずに MicDenied を投げる。
+    """
+    permission = request_mic_permission()
+    if permission == MIC_DENIED:
+        raise MicDenied(
+            "マイクの使用が macOS に許可されていません。システム設定 → プライバシーと"
+            "セキュリティ → マイク で、起動に使ったアプリ (XRAnalyze.command なら"
+            "ターミナル) をオンにして、アプリを起動し直してください"
+        )
+    if permission == MIC_UNDETERMINED:
+        raise MicDenied(
+            "macOS がマイクの使用の許可を求めています。確認の画面で「許可」を押してください"
+        )
     import sounddevice as sd
 
     info = sd.query_devices(device, "input")

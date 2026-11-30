@@ -1013,7 +1013,7 @@ const waveCtx = pWave.getContext("2d");
 // 「聞き取り中」以外のときに、波形の右へ出す短い文字。
 const VOICE_NOTE = {
   off: "無効", loading: "準備中", nomic: "マイク無し", nomodel: "モデル未取得",
-  elsewhere: "別のタブで使用中", disconnected: "未接続",
+  denied: "マイク許可なし", elsewhere: "別のタブで使用中", disconnected: "未接続",
 };
 const WAVE_W = 132, WAVE_H = 24;   // #p-wave の CSS の大きさ
 const WAVE_SPIKES = 9;             // 中央で振れる頂点の数

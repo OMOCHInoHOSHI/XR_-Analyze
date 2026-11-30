@@ -63,6 +63,7 @@
 | [0045](0045-voice-commands.md) | 音声コマンドは Vosk で言葉を絞って PC の中で聞き取り、判断はブラウザで行う | `voice.py` / `server.py` / `config.py` / `frontend/app.js` |
 | [0046](0046-mac-launcher.md) | macOS は XRAnalyze.command のダブルクリックで起動し、依存は初回に取得する | `XRAnalyze.command` / `packaging/bootstrap.sh` |
 | [0047](0047-avfoundation-index-order.md) | macOS のカメラ名は OpenCV と同じく uniqueID 順に並べる | `devices.py` |
+| [0048](0048-mic-permission.md) | macOS ではマイクの許可を開く前に確かめ、拒否されていれば画面とログで知らせる | `voice.py` / `packaging/bootstrap.sh` / `frontend/app.js` |
 
 > **0022 は欠番です。** 矢印の選び替えを「軸に沿った輪」にして端で一周させる決定を
 > 一度入れましたが、要求の読み違いだったため実装ごと取り消しました。経緯は

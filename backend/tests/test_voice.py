@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 import zipfile
@@ -239,6 +240,30 @@ def test_listener_reports_no_mic_when_it_cannot_open(monkeypatch):
         v.stop()
 
 
+def test_listener_reports_denied_once_and_recovers_when_permitted(monkeypatch, capsys):
+    monkeypatch.setattr(voice, "MIC_RETRY_SEC", 0.01)
+    allowed = threading.Event()
+    tries: list = []
+
+    def open_audio(device, on_audio):
+        tries.append(1)
+        if not allowed.is_set():
+            raise voice.MicDenied("マイクの使用が許可されていません")
+        return FakeStream(), 16000
+
+    v = voice.VoiceListener(Path("."), open_audio=open_audio,
+                            make_recognizer=lambda rate: FakeRecognizer({}))
+    v.start()
+    try:
+        assert wait_for(lambda: v.state == voice.DENIED and len(tries) >= 3)
+        # 見直すたびに同じ案内を出さない
+        assert capsys.readouterr().out.count("許可されていません") == 1
+        allowed.set()                      # システム設定でオンにした
+        assert wait_for(lambda: v.state == voice.LISTENING)
+    finally:
+        v.stop()
+
+
 def test_listener_reopens_when_the_mic_goes_away(monkeypatch):
     monkeypatch.setattr(voice, "MIC_RETRY_SEC", 0.01)
     streams: list[FakeStream] = []
@@ -266,6 +291,81 @@ def test_listener_reports_no_model_without_vosk_model(tmp_path):
     v = voice.VoiceListener(tmp_path / "none", "", open_audio=lambda d, cb: (FakeStream(), 16000))
     v.start()
     assert wait_for(lambda: v.state == voice.NO_MODEL)
+
+
+# --- macOS のマイクの許可 ---
+
+class FakeAVFoundation:
+    """AVFoundation (PyObjC) の代わり。許可の状態と、許可を求められたときの答えを決められる。"""
+
+    AVMediaTypeAudio = "soun"
+
+    def __init__(self, status: int, answer: int | None = None):
+        self.status = status
+        self.answer = answer    # 許可を求められたら、この状態にして答える (None は答えない)
+        self.requests = 0
+        self.AVCaptureDevice = SimpleNamespace(
+            authorizationStatusForMediaType_=lambda media: self.status,
+            requestAccessForMediaType_completionHandler_=self._request,
+        )
+
+    def _request(self, media, handler):
+        self.requests += 1
+        if self.answer is not None:
+            self.status = self.answer
+            # 本物と同じく、答えは別のスレッドで返る
+            threading.Thread(target=handler, args=(self.answer == 3,)).start()
+
+
+def use_fake_av(monkeypatch, av: FakeAVFoundation) -> None:
+    monkeypatch.setattr(voice.sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "AVFoundation", av)
+    monkeypatch.setattr(voice, "_mic_asked", False)
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [(0, voice.MIC_UNDETERMINED), (1, voice.MIC_DENIED), (2, voice.MIC_DENIED),
+     (3, voice.MIC_AUTHORIZED)],
+)
+def test_mic_permission_reads_the_os_status(monkeypatch, status, expected):
+    use_fake_av(monkeypatch, FakeAVFoundation(status))
+    assert voice.mic_permission() == expected
+
+
+def test_mic_permission_is_unknown_off_mac(monkeypatch):
+    monkeypatch.setattr(voice.sys, "platform", "win32")
+    assert voice.mic_permission() == voice.MIC_UNKNOWN
+
+
+def test_request_mic_permission_waits_for_the_answer(monkeypatch):
+    av = FakeAVFoundation(0, answer=3)
+    use_fake_av(monkeypatch, av)
+    assert voice.request_mic_permission(timeout=5) == voice.MIC_AUTHORIZED
+    assert av.requests == 1
+
+
+def test_request_mic_permission_asks_only_once(monkeypatch):
+    av = FakeAVFoundation(0)                # 確認の画面に答えないまま
+    use_fake_av(monkeypatch, av)
+    assert voice.request_mic_permission(timeout=0.01) == voice.MIC_UNDETERMINED
+    assert voice.request_mic_permission(timeout=0.01) == voice.MIC_UNDETERMINED
+    assert av.requests == 1
+
+
+def test_request_mic_permission_does_not_ask_once_decided(monkeypatch):
+    av = FakeAVFoundation(2)
+    use_fake_av(monkeypatch, av)
+    assert voice.request_mic_permission() == voice.MIC_DENIED
+    assert av.requests == 0
+
+
+@pytest.mark.parametrize("permission", [voice.MIC_DENIED, voice.MIC_UNDETERMINED])
+def test_mic_is_not_opened_without_permission(monkeypatch, permission):
+    # 開くと無音が届くだけで「聞き取り中」に見えてしまうので、開く前に止める
+    monkeypatch.setattr(voice, "request_mic_permission", lambda: permission)
+    with pytest.raises(voice.MicDenied):
+        voice._open_sounddevice(None, lambda pcm: None)
 
 
 def test_disabled_listener_is_off():
