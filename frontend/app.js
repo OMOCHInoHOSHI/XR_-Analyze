@@ -994,6 +994,8 @@ const SCOUT_TICK_MS = 70;       // 測定中のクリック音の間隔
 const SCOUT_TICK_FREQ = 880;    // 測定中のクリック音
 const SCOUT_TICK_GAIN = 0.03;
 const SCOUT_SETTLE_GAIN = 0.05; // 確定音 (控えめ)
+const SCOUT_FAULT_MS = 2800;    // 故障表示 (ひび割れ・ノイズ・計測不能) を出す時間
+const SCOUT_FAULT_GAIN = 0.05;  // 故障のノイズのピーク (確定音と同じくらい)
 
 let scoutAnim = null;      // カウントアップ中 { start, duration, to, raf, reading }
 let scoutAudio = null;     // AudioContext。最初のカウントアップで遅延生成する
@@ -1132,7 +1134,7 @@ function startScoutTick() {
 }
 
 // 確定音。計測不能のときは上昇音の代わりに下降させて振り切れを伝える。
-// 故障のノイズ・ひび割れは #20 で足す。
+// そのあと故障のノイズ・ひび割れを重ねる (#20)。
 function playScoutSettleSound(reading) {
   if (reading.unmeasurable) {
     playScoutTone(1200, 300, 260, "sine", SCOUT_SETTLE_GAIN);
@@ -1142,10 +1144,63 @@ function playScoutSettleSound(reading) {
   scoutLater(() => playScoutTone(1760, 1760, 90, "square", SCOUT_SETTLE_GAIN), 80);
 }
 
-// #19 では「計測不能」の表示を維持するだけ。#20 がこの関数を拡張し、
-// ノイズ・ひび割れ・故障音を足す。
+// 減衰する白色ノイズを1発鳴らす。AudioBuffer に乱数を直接埋めるので、音源
+// ファイルは要らない。鳴らせない環境では何もしない (表示は音に依存しない)。
+function playScoutNoiseBurst(durSec, peak) {
+  const ctx = scoutAudioContext();
+  // 自動再生制限で止まっている間は予約しない (playScoutTone と同じ扱い)。
+  if (!ctx || ctx.state !== "running") return;
+  try {
+    const rate = ctx.sampleRate;
+    const len = Math.max(1, Math.floor(rate * durSec));
+    const buffer = ctx.createBuffer(1, len, rate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      // 終端へ向かって落とす。二乗すると最初だけ強く「バリッ」と鳴る。
+      const decay = 1 - i / len;
+      data[i] = (Math.random() * 2 - 1) * decay * decay;
+    }
+    const src = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    src.buffer = buffer;
+    // ぶつっというクリックを避けるため、立ち上がりだけ数ミリ秒で絞る。
+    const t0 = ctx.currentTime;
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(peak, t0 + 0.004);
+    src.connect(gain);
+    gain.connect(ctx.destination);
+    src.start();
+    scoutVoices.add(src);
+    // 鳴り終えたものは集合から外す。停止時は stopScoutSound() が stop() する。
+    src.addEventListener("ended", () => scoutVoices.delete(src));
+  } catch {
+    // ノードの生成・接続に失敗しても表示は止めない。
+  }
+}
+
+// 故障音。長めのノイズに短い第二のバーストを重ねて「ひび割れ」らしくする。
+function playScoutFaultNoise() {
+  playScoutNoiseBurst(0.35, SCOUT_FAULT_GAIN);
+  scoutLater(() => playScoutNoiseBurst(0.12, SCOUT_FAULT_GAIN * 0.6), 120);
+}
+
+// 計測不能の故障表示を消す。属性は空文字を入れず、属性ごと削除する
+// (data-scout と同じ扱い。消し忘れに気づきやすくする)。
+function clearScoutFault() {
+  delete stage.dataset.fault;
+  scoutEl.classList.remove("fault");
+}
+
+// 振り切れたとき (#20)。上限まで駆け上がったあと、数秒だけノイズ・ひび割れ・
+// 「計測不能」を出して通常表示へ戻す。停止経路 (選び替え・解除・見失い・モード
+// 切替・調整入り) はすべて stopScoutCountUp() を通るので、そこで即座に消える。
 function onScoutOverflow(reading) {
-  // #20 がノイズ・ひび割れ・故障音を足す
+  stage.dataset.fault = "on";
+  scoutEl.classList.add("fault");
+  playScoutFaultNoise();
+  // 停止時は scoutLater のタイマーごと取り消されるため、解除後に故障表示が
+  // 遅れて復活することはない。
+  scoutLater(clearScoutFault, SCOUT_FAULT_MS);
 }
 
 // --- カウントアップと表示のライフサイクル ------------------------------------
@@ -1159,7 +1214,10 @@ function dismissScoutReading() {
 
 // 表示と音を止める。値 (scoutReading) は呼び出し側が決める。
 // settled はここでは立てない (選択変更・解除では確定扱いにしない)。
+// 故障表示 (#20) もここで消す。呼び出し側は全停止経路 (選び替え・解除・見失い・
+// モード切替・調整入り) がこの関数を通るため、消し忘れが起きない。
 function stopScoutCountUp() {
+  clearScoutFault();
   if (scoutAnim) {
     cancelAnimationFrame(scoutAnim.raf);
     scoutAnim = null;

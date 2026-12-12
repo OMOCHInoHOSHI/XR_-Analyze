@@ -497,3 +497,67 @@ html, body { margin: 0; height: 100%; background: #000; color: #0f0;
 #stage[data-scout="on"][data-theme="ring"] .d2 { box-shadow: 0 0 6px var(--c); }
 #stage[data-scout="on"][data-theme="azure"] .d1 { box-shadow: 0 0 10px var(--c); }
 #stage[data-scout="on"][data-theme="azure"] .d2 { box-shadow: 0 0 6px var(--c); }
+
+/* --- 計測不能の故障演出 (#20) ---------------------------------------------
+   振り切れたときだけ #stage に data-fault を立て、画面全体へひび割れと走査線の
+   ノイズを重ねる。故障は数秒で消える (JS の SCOUT_FAULT_MS)。新しい固定色は
+   足さず、測定中の緑 (--c) と暗幕の rgba(0,14,22,...) だけで作る。
+   #stage::before / ::after はこれ以外で使っていない。 */
+#stage[data-fault="on"]::before {
+  content: ""; position: absolute; inset: 0;
+  z-index: 1; pointer-events: none;
+  opacity: .35;
+  /* 斜めの細い線を4本。角度と位置を散らして「ひび」に見せる。 */
+  background:
+    linear-gradient(103deg, transparent 28.90%, var(--c) 28.96%,
+      var(--c) 29.04%, transparent 29.10%),
+    linear-gradient(74deg, transparent 57.90%, var(--c) 57.96%,
+      var(--c) 58.02%, transparent 58.08%),
+    linear-gradient(158deg, transparent 71.90%, var(--c) 71.96%,
+      var(--c) 72.06%, transparent 72.12%),
+    linear-gradient(52deg, transparent 44.94%, var(--c) 44.97%,
+      var(--c) 45.03%, transparent 45.06%);
+}
+#stage[data-fault="on"]::after {
+  content: ""; position: absolute; inset: -2px;
+  z-index: 2; pointer-events: none;
+  opacity: .18;
+  /* 横縞 (走査線) と縦縞 (信号の乱れ) を重ねる。inset を広げているのは、
+     揺らすときに縁が欠けないようにするため。 */
+  background-image:
+    repeating-linear-gradient(0deg,
+      rgba(0, 14, 22, .85) 0, rgba(0, 14, 22, .85) 1px,
+      rgba(0, 14, 22, 0) 1px, rgba(0, 14, 22, 0) 3px),
+    repeating-linear-gradient(90deg,
+      var(--c) 0, var(--c) 1px,
+      rgba(0, 14, 22, 0) 1px, rgba(0, 14, 22, 0) 5px);
+  animation: scout-noise .12s steps(2) infinite;
+}
+/* 数字のちらつき。ずらした text-shadow と transform で、表示が壊れかけている
+   ように見せる。影は同じ --c の透明度だけを変える (color-mix 非対応の環境では
+   基本の text-shadow に戻る)。 */
+#scout.fault .s-value {
+  animation: scout-glitch .16s steps(2) infinite;
+  background: rgba(0, 14, 22, .72);
+  text-shadow:
+    -2px 0 6px color-mix(in srgb, var(--c) 55%, transparent),
+     2px 0 8px var(--c);
+}
+/* 階層は故障中だけ少し薄くして、数値へ視線を寄せる。 */
+#scout.fault .s-tier { opacity: .5; }
+@keyframes scout-noise {
+  0%, 49.9% { transform: translate(0, 0); }
+  50%, 100% { transform: translate(-1px, 1px); }
+}
+@keyframes scout-glitch {
+  0%, 100% { transform: translate(0, 0); }
+  20% { transform: translate(-2px, 1px); }
+  40% { transform: translate(2px, -1px); }
+  60% { transform: translate(-1px, -1px); }
+  80% { transform: translate(1px, 1px); }
+}
+/* 動きを減らす設定では揺れ・ちらつきを止める。静的なひび割れとノイズは残す。 */
+@media (prefers-reduced-motion: reduce) {
+  #stage[data-fault="on"]::after { animation: none; }
+  #scout.fault .s-value { animation: none; }
+}
