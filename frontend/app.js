@@ -989,6 +989,8 @@ let scoutDismissed = false;
 // ため、上限 (SCOUT_MAX) まで駆け上がってから「計測不能」へ切り替える (#20)。
 // イージングは「速く上がって最後に緩む」3次曲線 (1 - (1 - t)^3)。
 const SCOUT_COUNT_MS = 1500;
+const SCOUT_VISION_MS = 3600;         // 人のカウントアップ時間 (段階2の画像判定の待ちを埋める)
+const SCOUT_VISION_TIMEOUT_MS = 8000; // /physique fetch の安全弁。表示自体は 3.6 秒で確定する
 const SCOUT_MAX = 999999;
 const SCOUT_TICK_MS = 70;       // 測定中のクリック音の間隔
 const SCOUT_TICK_FREQ = 880;    // 測定中のクリック音
@@ -1354,6 +1356,76 @@ function playScoutSpeech() {
   playScoutReaction(group);
 }
 
+// --- 画像対応 LLM による体格判定 (#24・段階2) --------------------------------
+// 人のカウントアップ中 (3.6秒) に /physique へ問い合わせ、体格6分類が返ったら
+// その分類で戦闘力を引き直す。失敗・時間切れ・カウントアップ完了後の遅延応答は
+// 黙って捨て、段階1 (ラベルだけの分類) の値のまま確定させる。
+let scoutVisionSeq = 0;
+let scoutVisionReq = null; // { seq, ctrl, timer }
+
+function stopScoutVision() {
+  scoutVisionSeq++;
+  if (scoutVisionReq) {
+    clearTimeout(scoutVisionReq.timer);
+    try { scoutVisionReq.ctrl.abort(); } catch {}
+    scoutVisionReq = null;
+  }
+}
+
+function applyScoutPhysique(reading, physiqueKey) {
+  if (!physiqueKey || !Object.prototype.hasOwnProperty.call(PowerLevel.PHYSIQUE_PROB, physiqueKey)) {
+    return;
+  }
+  // 段階1と同じ分類なら引き直さない (値と階層を保ち、無駄なジャンプを避ける)。
+  if (physiqueKey === reading.physique) return;
+  const next = PowerLevel.drawHumanPower(physiqueKey);
+  reading.power = next.power;
+  reading.tier = next.tier;
+  reading.unmeasurable = next.unmeasurable === true;
+  reading.physique = next.physique;
+  if (scoutAnim && scoutAnim.reading === reading) {
+    scoutAnim.to = reading.unmeasurable ? SCOUT_MAX : reading.power;
+    sTier.textContent = PowerLevel.TIER_NAMES[reading.tier];
+  }
+  // 値と階層が変わったので、数値と反応の先読みを新しい値でやり直す。
+  prefetchScoutSpeech(reading);
+}
+
+function requestScoutPhysique(reading) {
+  // 動物 (physique === null) は段階1の手書き表だけで決まるため問い合わせない。
+  if (!reading || reading.physique === null) return;
+  stopScoutVision();
+  const seq = scoutVisionSeq;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => {
+    try { ctrl.abort(); } catch {}
+  }, SCOUT_VISION_TIMEOUT_MS);
+  scoutVisionReq = { seq, ctrl, timer };
+  fetch("/physique", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ box: scoutBoxOf(reading.box) }),
+    signal: ctrl.signal,
+  })
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error("physique"))))
+    .then((json) => {
+      if (seq !== scoutVisionSeq) return;
+      clearTimeout(timer);
+      scoutVisionReq = null;
+      if (scoutReading !== reading || reading.settled) return;
+      if (json && typeof json.physique === "string") {
+        applyScoutPhysique(reading, json.physique);
+      }
+    })
+    .catch(() => {
+      // 失敗・abort は黙って諦める (段階1の値のまま)。
+      if (seq === scoutVisionSeq) {
+        clearTimeout(timer);
+        scoutVisionReq = null;
+      }
+    });
+}
+
 // 計測不能の故障表示を消す。属性は空文字を入れず、属性ごと削除する
 // (data-scout と同じ扱い。消し忘れに気づきやすくする)。
 function clearScoutFault() {
@@ -1396,6 +1468,7 @@ function stopScoutCountUp() {
   // 測定値の読み上げも同じ停止経路で止める (選び替え・解除・見失い・モード切替・
   // 調整入りはすべてここを通る)。遅れて届く音声も seq で捨てる。
   stopScoutSpeech();
+  stopScoutVision();
   scoutEl.classList.remove("on");
   scoutEl.classList.remove("above");
 }
@@ -1447,6 +1520,8 @@ function finishScoutCountUp(a) {
   // クリック音だけを止める。これから鳴らす確定音のタイマーは消さない。
   stopScoutTick();
   const reading = a.reading;
+  // 確定後に届く体格判定は採用しない。
+  stopScoutVision();
   reading.settled = true;
   sValue.textContent = reading.unmeasurable ? "計測不能" : String(reading.power);
   playScoutSettleSound(reading);
@@ -1459,17 +1534,19 @@ function finishScoutCountUp(a) {
 // 新しい対象の値を 0 から駆け上げる。前の表示・rAF・音は最初にすべて止める。
 function startScoutCountUp(reading) {
   stopScoutCountUp();
-  // カウントアップ (約1.5秒) の間に合成を終わらせる狙いで、先に音声を取りに行く。
-  // 数値と階層ごとの反応を並行して頼む (計測不能は反応だけ)。
+  // カウントアップの間に合成を終わらせる狙いで、先に音声を取りに行く。
+  // 数値と階層ごとの反応を並行して頼む (計測不能は反応だけ。人の段階2で分類が
+  // 変わったら新しい値で先読みをやり直す)。
   prefetchScoutSpeech(reading);
   reading.settled = false;
   reading.lost = false;
   // 表示を始める以上、解除による抑制は解けている。
   scoutDismissed = false;
+  const duration = reading.physique !== null ? SCOUT_VISION_MS : SCOUT_COUNT_MS;
   const to = reading.unmeasurable ? SCOUT_MAX : reading.power;
   scoutAnim = {
     start: performance.now(),
-    duration: SCOUT_COUNT_MS,
+    duration,
     to,
     reading,
     raf: 0,
@@ -1480,6 +1557,7 @@ function startScoutCountUp(reading) {
   renderScoutReadout();
   scoutAnim.raf = requestAnimationFrame(scoutCountFrame);
   startScoutTick();
+  if (reading.physique !== null) requestScoutPhysique(reading);
 }
 
 // target は visibleBoxes が返した「今表示している1件」。null なら値も落とす。

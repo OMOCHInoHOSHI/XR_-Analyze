@@ -12,6 +12,7 @@
   POST /calib/save  -> 現在の調整値をファイルへ保存 (次回起動時に自動で復元)
   POST /explain     -> 物体ラベルから日本語の説明文を生成 (Ollama のローカルLLM)
   POST /speak       -> 鑑定文の読み上げ音声(WAV)を返す (macOS の say)
+  POST /physique    -> 切り抜き画像から人物の体格を6分類する (段階2・Ollama の画像対応LLM)
 
 起動:
   cd "XR_ Analyze"
@@ -38,6 +39,7 @@ from . import calib_store, config, speak_cache, tts
 # `explain` で、モジュール名とかぶるため(ハンドラ定義でグローバルの
 # `explain` がハンドラ関数自身に上書きされてしまう)。
 from . import explain as explain_mod
+from . import physique as physique_mod
 from .detector import Detector
 from .pipeline import Pipeline
 
@@ -483,6 +485,57 @@ def speak(req: SpeakRequest):
         _trim_speak_cache()
     speak_cache.store(req.label, text, data)
     return Response(content=data, media_type="audio/wav")
+
+
+# 画像推論 (Ollama VISION_MODEL) の直列化ロック。同時に複数の体格判定が走って
+# VRAM を奪い合わないようにする。snapshot() はロックの外で取ってよい。
+_physique_lock = threading.Lock()
+
+
+class PhysiqueBox(BaseModel):
+    """正規化座標 (0〜1、左上原点) の検出枠。"""
+
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+class PhysiqueRequest(BaseModel):
+    """体格判定の対象枠。切り抜きはサーバ側の最新フレームから作る。"""
+
+    box: PhysiqueBox
+
+
+def _clamp01(v: float) -> float:
+    return min(1.0, max(0.0, float(v)))
+
+
+@app.post("/physique")
+def physique(req: PhysiqueRequest):
+    """
+    段階2。切り抜きはサーバの最新フレームから作る。失敗時はフロントが段階1へフォールバックする。
+    """
+    if req.box.w <= 0 or req.box.h <= 0:
+        raise HTTPException(status_code=400, detail="枠の幅と高さは正の値が必要です")
+    if pipeline is None:
+        raise HTTPException(status_code=503, detail="映像がありません")
+    _, frame, _ = pipeline.snapshot()
+    if frame is None:
+        raise HTTPException(status_code=503, detail="映像がありません")
+
+    clamped_box = (
+        _clamp01(req.box.x),
+        _clamp01(req.box.y),
+        _clamp01(req.box.w),
+        _clamp01(req.box.h),
+    )
+    try:
+        with _physique_lock:
+            key = physique_mod.classify(frame, clamped_box)
+    except physique_mod.PhysiqueUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    return {"physique": key}
 
 
 @app.websocket("/ws")
