@@ -1,8 +1,9 @@
 // キー操作:
-//   m        : モードの円盤を開く (単体鑑定 / 広域鑑定 / 調整)。
+//   m        : モードの円盤を開く (単体鑑定 / 広域鑑定 / 戦闘力測定 / 調整)。
 //              数字で即確定 / ←↑↓→ で選び Enter で確定。調整モード中も効く
-//   ←↑↓→    : 単体鑑定で対象を選び替える(その向きにある最も近い検出へ)
-//   Enter    : 選んでいる対象に鑑定を固定 / 固定を解除
+//   ←↑↓→    : 単体鑑定と戦闘力測定で対象を選び替える(その向きにある最も近い検出へ)
+//              戦闘力測定の候補は人と動物だけで、それ以外は枠も出ない
+//   Enter    : 選んでいる対象を固定 / 固定を解除 (単体鑑定は説明も開き、測定は値を保持)
 //   Esc      : 選択・固定を解除して照準ベースに戻す
 //   説明ウィンドウ表示中: Enter/Esc でウィンドウを閉じる (それ以外のキーは無効)
 //   c        : 調整モードの出入り(ズーム・切り抜き位置・保存はこの中だけ)
@@ -74,12 +75,15 @@ function applyUiScale(v) {
 let uiScale = loadUiScale();
 applyUiScale(uiScale);
 
-// --- 鑑定法 -----------------------------------------------------------------
+// --- モード -----------------------------------------------------------------
 // 単体鑑定: 常に1件だけ枠を出す。矢印で対象を選び替え、Enter で固定する。
 // 広域鑑定: 信頼度の高い順に最大10件を出す(既定。従来の挙動に近い)。
+// 戦闘力測定: 単体鑑定と同じ操作で、人と動物だけを対象にする。値の抽選・表示・
+//             音は後続の issue で足す (理由: docs/adr/0041-power-level-scouter-mode.md)。
 const MODE_SINGLE = "single";
 const MODE_MULTI = "multi";
 const MULTI_MAX = 10;
+const MODE_SCOUT = "scout";
 // 調整は鑑定法ではないが、利用者から見れば「今どのモードにいるか」は同じ問いなので
 // 円盤に並べる (理由: docs/adr/0021-mode-wheel-with-calibration.md)
 const MODE_CALIB = "calib";
@@ -89,11 +93,12 @@ const MODES = [
   { id: MODE_SINGLE, key: "1", num: "壱", name: "単体鑑定" },
   { id: MODE_MULTI, key: "2", num: "弐", name: "広域鑑定" },
   { id: MODE_CALIB, key: "3", num: "参", name: "調整" },
+  { id: MODE_SCOUT, key: "4", num: "肆", name: "戦闘力測定" },
 ];
 const MODE_LABEL = {};
 for (const m of MODES) MODE_LABEL[m.id] = m.name;
 
-// 直前に使っていた鑑定法を次回の起動へ引き継ぐ。UIの拡大率(UI_SCALE_KEY、上記)と
+// 直前に使っていたモードを次回の起動へ引き継ぐ。UIの拡大率(UI_SCALE_KEY、上記)と
 // 同じ作法で localStorage に置く。調整は鑑定法ではなく一時的な状態なので保存の
 // 対象にしない(調整モードのまま終えても次回は既定の MODE_MULTI から始まる)。
 const MODE_KEY = "mode";
@@ -104,8 +109,9 @@ function loadMode() {
   // 止まって起動できなくなる。読めなければ既定(MODE_MULTI)へ倒す。
   try {
     const v = localStorage.getItem(MODE_KEY);
-    // 無い/壊れている/未知のモードIDなら既定(MODE_MULTI)へ
-    return v === MODE_SINGLE || v === MODE_MULTI ? v : MODE_MULTI;
+    // 無い/壊れている/未知のモードIDなら既定(MODE_MULTI)へ。測定モードも
+    // 直前のモードとして復元する (理由: docs/adr/0029-mode-persistence.md)。
+    return v === MODE_SINGLE || v === MODE_MULTI || v === MODE_SCOUT ? v : MODE_MULTI;
   } catch {
     return MODE_MULTI;
   }
@@ -293,7 +299,7 @@ let sel = null;          // 選択/固定中の枠(検出1件のコピー)。nul
 let selLocked = false;   // true なら固定(Enter済み)、false なら選択中
 let selLostAt = 0;       // 見失った時刻(ms)。0 なら追従できている
 let selGraceTimer = null;  // 猶予切れの描き直し予約(再追従できたら取り消す)
-let currentTarget = null;  // 単体鑑定で今表示している1件(矢印の起点・Enterの対象)
+let currentTarget = null;  // 単体鑑定と戦闘力測定で今表示している1件(矢印の起点・Enterの対象)
 
 // 保存結果などの一時メッセージ。HUDはWS受信ごとに描き直されるため、
 // 期限(ms)を持たせて render() 側で合成する。
@@ -354,7 +360,7 @@ function clearSel() {
 
 function setMode(next) {
   // 選び直しただけで解除はしない。円盤を開いて確認し、そのまま確定して閉じる
-  // (カーソルは今の鑑定法から始まるので Enter の空打ちになる) のは自然な操作で、
+  // (カーソルは今のモードから始まるので Enter の空打ちになる) のは自然な操作で、
   // そこで固定が外れると「固定は明示的な解除でだけ外れる」前提が壊れる。
   if (next === mode) {
     toast(`${MODE_LABEL[next]} ── 変更なし`);
@@ -363,24 +369,26 @@ function setMode(next) {
   mode = next;
   // 保存に失敗しても鑑定そのものは成立するので、読み込みと同じく黙って諦める。
   try { localStorage.setItem(MODE_KEY, mode); } catch {}
-  // 鑑定法をまたいで選択を残すと、広域鑑定中に見えない固定状態が残るため解除する。
+  // モードをまたいで選択を残すと、広域鑑定中に見えない固定状態が残るため解除する。
   clearSel();
   currentTarget = null;
   toast(
     next === MODE_MULTI
       ? `${MODE_LABEL[next]} ── 最大${MULTI_MAX}件`
+      : next === MODE_SCOUT
+      ? `${MODE_LABEL[next]} ── 人と動物だけ  ←↑↓→で対象を選択  Enterで固定`
       : `${MODE_LABEL[next]} ── ←↑↓→で対象を選択  Enterで固定`
   );
 }
 
-// 円盤が「現在」として指すモード。鑑定法と調整は排他に扱うので常に1つに決まる
+// 円盤が「現在」として指すモード。モードと調整は排他に扱うので常に1つに決まる
 // (理由: docs/adr/0021-mode-wheel-with-calibration.md)
 function activeMode() {
   return calibMode ? MODE_CALIB : mode;
 }
 
-// 円盤で選んだモードを適用する。調整を選べば鑑定法は覚えたまま調整へ入り、
-// 鑑定法を選べば調整から抜ける。どちらも「選び直しただけ」なら解除はしない。
+// 円盤で選んだモードを適用する。調整を選べば元のモードは覚えたまま調整へ入り、
+// それ以外を選べば調整から抜ける。どちらも「選び直しただけ」なら解除はしない。
 function selectMode(id) {
   if (id === MODE_CALIB) {
     if (calibMode) {
@@ -391,8 +399,8 @@ function selectMode(id) {
     return;
   }
   if (calibMode) {
-    // 鑑定法を選んだので調整から抜ける。setCalibMode は終了の報せを出すため、
-    // ここでは旗だけ倒して報せは鑑定法側にまとめる。
+    // モードを選んだので調整から抜ける。setCalibMode は終了の報せを出すため、
+    // ここでは旗だけ倒して報せはモード側にまとめる。
     calibMode = false;
     if (id === mode) {
       toast(`調整を終えて ${MODE_LABEL[id]} へ`);
@@ -403,7 +411,7 @@ function selectMode(id) {
 }
 
 // 円盤の項目を作って円周上に並べる。角度は項目数から出すので、MODES に足すだけで
-// 配置が追従する。12時から時計回りに等間隔(壱=12時 / 弐=4時 / 参=8時)。
+// 配置が追従する。12時から時計回りに等間隔(4項目なら壱=12時 / 弐=3時 / 参=6時 / 肆=9時)。
 // 盤は → で左回りに回り、次の項目が12時へ滑ってくる。並びを優先して
 // この向きに戻した (理由: docs/adr/0031-wheel-layout-restored.md)。
 function buildWheel() {
@@ -562,15 +570,29 @@ function toggleVideo() {
   if (showVideo && videoBroken) retryVideo();
 }
 
+// 単体鑑定と戦闘力測定は、照準・矢印・固定の操作を共有する。広域鑑定と調整では
+// 対象を選ばない (理由: docs/adr/0041-power-level-scouter-mode.md)。
+function canSelectTarget() {
+  return mode === MODE_SINGLE || mode === MODE_SCOUT;
+}
+
+// 固定の報せに使う語。単体鑑定は従来どおり「鑑定」、戦闘力測定は「測定」。
+function lockWord() {
+  return mode === MODE_SCOUT ? "測定" : "鑑定";
+}
+
 // 矢印で対象を選び替える。選び直した対象は「選択中」であって固定ではない。
 // 固定中に矢印を押したときも選択中へ戻す(固定は Enter でやり直す)。
 function navigate(key) {
-  if (mode !== MODE_SINGLE) {
-    toast("対象の選択は単体鑑定(m→1)のみ");
+  if (!canSelectTarget()) {
+    toast("対象の選択は単体鑑定(m→1)と戦闘力測定(m→4)のみ");
     return;
   }
   if (!lastPayload) return;
-  const next = navTarget(lastPayload.detections, viewRect(), NAV_DIR[key]);
+  // 戦闘力測定では人と動物だけを候補にする。ここで絞らないと、枠に出ていない
+  // 対象外の物体へ矢印が飛んでしまう (理由: docs/adr/0041-power-level-scouter-mode.md)。
+  const dets = measurableDetections(lastPayload.detections);
+  const next = navTarget(dets, viewRect(), NAV_DIR[key]);
   if (!next) {
     toast("その向きに対象がありません");
     return;
@@ -583,13 +605,13 @@ function navigate(key) {
 }
 
 function toggleLock() {
-  if (mode !== MODE_SINGLE) {
-    toast("鑑定の固定は単体鑑定(m→1)のみ");
+  if (!canSelectTarget()) {
+    toast("固定は単体鑑定(m→1)と戦闘力測定(m→4)のみ");
     return;
   }
   if (sel && selLocked) {
     clearSel();
-    toast("鑑定の固定を解除");
+    toast(`${lockWord()}の固定を解除`);
     return;
   }
   // 選択中ならその対象を、選択していなければ照準が指している対象を固定する。
@@ -602,10 +624,12 @@ function toggleLock() {
   selLocked = true;
   selLostAt = 0;
   clearTimeout(selGraceTimer);
-  toast(`鑑定を固定 ── ${target.label_ja || target.label}`);
+  toast(`${lockWord()}を固定 ── ${target.label_ja || target.label}`);
   // 固定した瞬間に説明ウィンドウを出す。解除のときは出さない
-  // (理由: docs/adr/0024-llm-object-explanation.md)
-  openExplain(target);
+  // (理由: docs/adr/0024-llm-object-explanation.md)。戦闘力測定は値と対象を
+  // 保持するだけのモードなので、LLM の鑑定文は開かない
+  // (理由: docs/adr/0041-power-level-scouter-mode.md)。
+  if (mode !== MODE_SCOUT) openExplain(target);
 }
 
 // Esc は「今かかっている状態を1つ外す」。円盤 → 調整モード → 選択/固定 の順に外すが、
@@ -616,7 +640,7 @@ function onEscape() {
   if (sel) {
     const wasLocked = selLocked;
     clearSel();
-    toast(wasLocked ? "鑑定の固定を解除" : "選択を解除 ── 照準に戻ります");
+    toast(wasLocked ? `${lockWord()}の固定を解除` : "選択を解除 ── 照準に戻ります");
   }
 }
 
@@ -757,6 +781,14 @@ function viewRect() {
   return { x: (W - vw) / 2, y: (H - vh) / 2, w: vw, h: vh };
 }
 
+// 戦闘力測定では人と動物だけを枠・照準・矢印の候補にする。対象外の物体は
+// 枠を出さず、照準も矢印も拾わない (理由: docs/adr/0041-power-level-scouter-mode.md)。
+// 引数の配列は書き換えず、絞り込んだ新しい配列を返す(絞り込みが無いときはそのまま)。
+function measurableDetections(dets) {
+  if (mode !== MODE_SCOUT) return dets;
+  return dets.filter((d) => PowerLevel.isMeasurable(d.label));
+}
+
 // 画面中心からの距離を「表示ピクセル」で測る (理由: docs/adr/0011-gaze-target-selection.md)
 function centerDistPx(d, r) {
   const dx = (d.x + d.w / 2 - 0.5) * r.w;
@@ -768,7 +800,7 @@ function centerDistPx(d, r) {
 // (理由: docs/adr/0011-gaze-target-selection.md)
 const GAZE_RADIUS = 0.25;
 
-// 単体鑑定で表示する1件 = 「今見ているもの」。
+// 単体鑑定と戦闘力測定で表示する1件 = 「今見ているもの」。
 //   1. 画面中心(照準)を含む検出。複数あれば面積の小さい方(より具体的な対象)
 //   2. 無ければ、照準から GAZE_RADIUS 以内で最も近い検出
 //   3. どちらも無ければ null (枠を出さない)
@@ -853,13 +885,17 @@ function trackSel(dets) {
 
 // 実際に描く検出のリストを決める。_state は枠の見た目("picked"/"locked"/"lost")用。
 function visibleBoxes(dets, r) {
+  // 戦闘力測定は人と動物だけを候補にする。枠・照準・追従(trackSel/gazeTarget)の
+  // すべてを絞った配列に対して行う (理由: docs/adr/0041-power-level-scouter-mode.md)。
+  const targets = measurableDetections(dets);
+
   if (mode === MODE_MULTI) {
     currentTarget = null;
-    return [...dets].sort((a, b) => b.confidence - a.confidence).slice(0, MULTI_MAX);
+    return [...targets].sort((a, b) => b.confidence - a.confidence).slice(0, MULTI_MAX);
   }
 
   if (sel) {
-    const hit = trackSel(dets);
+    const hit = trackSel(targets);
     if (hit) {
       sel = { ...hit };   // 追従できたので枠を更新
       selLostAt = 0;
@@ -874,10 +910,12 @@ function visibleBoxes(dets, r) {
       // (理由: docs/adr/0028-readout-holds-the-target.md)。窓を閉じたときの
       // 解除は closeExplain() 側で行う。
       const wasLocked = selLocked;
+      // 測定モードでは「測定の固定」と名乗る。単体鑑定の文言は変えない。
+      const lockedText = mode === MODE_SCOUT ? "測定の固定" : "固定";
       clearSel();
       // render 中なので描き直しはしない
       setToast(wasLocked
-        ? "固定を解除 ── 対象を見失いました"
+        ? `${lockedText}を解除 ── 対象を見失いました`
         : "選択を解除 ── 対象を見失いました");
     }
     if (sel) {
@@ -887,7 +925,7 @@ function visibleBoxes(dets, r) {
     }
   }
 
-  currentTarget = gazeTarget(dets, r);
+  currentTarget = gazeTarget(targets, r);
   return currentTarget ? [currentTarget] : [];
 }
 
@@ -917,9 +955,9 @@ function render(payload) {
   lastPayload = payload;
   const r = viewRect();
   const boxes = visibleBoxes(payload.detections, r);
-  // 照準は単体鑑定でだけ意味を持つ(広域鑑定は中心で絞り込まない)。
+  // 照準は単体鑑定と戦闘力測定でだけ意味を持つ(広域鑑定は中心で絞り込まない)。
   // 円盤や説明ウィンドウが中央にある間は重なるので消す。
-  reticle.style.display = mode === MODE_SINGLE && !wheelOpen && !explainOpen ? "block" : "none";
+  reticle.style.display = canSelectTarget() && !wheelOpen && !explainOpen ? "block" : "none";
   // 対象を選んでいる間、照準はもう対象を決めていないので薄くする
   // (理由: docs/adr/0020-arrow-target-navigation.md)
   reticle.classList.toggle("dim", !!sel);
@@ -946,7 +984,7 @@ function render(payload) {
   // 状態は「今どう見ているか」を1語で出す (理由: docs/adr/0010-client-side-display-policy.md)
   pState.textContent = calibMode ? "調整中"
     : mode === MODE_MULTI ? "広域走査"
-    : !sel ? "走査中"
+    : !sel ? (mode === MODE_SCOUT ? "測定中" : "走査中")
     : selLostAt ? "見失い"
     : selLocked ? "固定" : "選択中";
   pModeName.textContent = MODE_LABEL[mode];
@@ -959,7 +997,7 @@ function render(payload) {
   const msg = Date.now() < toastUntil ? toastText : "";
   pMsg.textContent = msg;
   pMsg.style.display = msg ? "block" : "none";
-  // 鑑定法が変わればカーソルと「現在」の印もずれるので、盤も描き直す。
+  // モードが変わればカーソルと「現在」の印もずれるので、盤も描き直す。
   renderWheel();
 
   // --- デバッグ行 ---
@@ -972,7 +1010,7 @@ function render(payload) {
     ? ` | 意匠 ${THEMES[themeIndex].name}(1-${THEMES.length}で切替)` : "";
   const hint = calibMode
     ? ` | 調整中: ←↑↓→:位置  +/-:ズーム  f/v:文字サイズ  0:リセット  s:保存  m:モード  c/Esc:終了`
-    : mode === MODE_SINGLE
+    : canSelectTarget()
     ? ` | m:モード  ←↑↓→:対象選択  Enter:固定  Esc:解除  c:調整  'd':映像`
     : ` | m:モード  c:調整  'd':映像`;
   // 表示は絞っても objects は検出総数を出す(絞り込みで見えていない数が分かる)。
