@@ -405,6 +405,10 @@ class SpeakRequest(BaseModel):
 
     label: str
     text: str
+    # 測定値の読み上げのように、本文が毎回変わる音声は保存したくない。
+    # False にするとメモリLRU・ディスクキャッシュ・先読みジョブのどれも使わない
+    # (理由: docs/adr/0039-speak-persistent-cache.md / docs/adr/0041-power-level-scouter-mode.md)。
+    store: bool = True
 
 
 @app.post("/speak")
@@ -422,7 +426,25 @@ def speak(req: SpeakRequest):
     キャッシュ(backend/speak_cache.py)を試す。本文のハッシュも一致していれば
     合成をスキップしてそのまま返せる(理由: docs/adr/0039-speak-persistent-cache.md)。
     退避路・先読みで新たに合成した結果はディスクにも書き、次回以降に備える。
+
+    store=False は測定値の読み上げ用で、値が毎回変わるため永続キャッシュに
+    載せない (docs/adr/0039-speak-persistent-cache.md /
+    docs/adr/0041-power-level-scouter-mode.md)。この場合はメモリLRU・ディスク
+    キャッシュ・先読みジョブのいずれも読まず・書かず、毎回その場で合成して
+    そのまま返す。
     """
+    if not req.store:
+        # 測定値は再訪しない (毎回抽選し直す) ため、キャッシュは一度も引かない。
+        # 先読みジョブは鑑定文単位の仕組みなので、数値の本文では待たない。
+        text = req.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="読み上げる文がありません")
+        try:
+            data = tts.synthesize(text)
+        except tts.TTSUnavailable as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+        return Response(content=data, media_type="audio/wav")
+
     with _speak_lock:
         cached = _speak_cache.get(req.label)
         if cached is not None:

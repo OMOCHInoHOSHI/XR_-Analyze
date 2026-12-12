@@ -1184,6 +1184,82 @@ function playScoutFaultNoise() {
   scoutLater(() => playScoutNoiseBurst(0.12, SCOUT_FAULT_GAIN * 0.6), 120);
 }
 
+// --- 測定値の読み上げ (#22) --------------------------------------------------
+// カウントアップが止まったら「戦闘力……五万三千」と読み上げる。値は毎回変わるため
+// /speak へ store:false を付け、メモリ・ディスクのキャッシュに載せない
+// (理由: docs/adr/0039-speak-persistent-cache.md / docs/adr/0041-power-level-scouter-mode.md)。
+// 説明ウィンドウ用の speak()/speakSeq/speakAudio とは状態を分ける。両モードは
+// 排他なので、音が重なることはない。
+let scoutSpeechSeq = 0;
+let scoutSpeech = null;   // { seq, url, audio, ready, playOnReady, failed }
+
+// 鳴っている測定値の音声を止め、遅れて届いた応答も捨てる。既存の stopSpeak と
+// 同じ作法で、世代番号 (seq) を進めてから pause と解放を行う。
+function stopScoutSpeech() {
+  scoutSpeechSeq++;
+  const s = scoutSpeech;
+  scoutSpeech = null;
+  if (!s) return;
+  if (s.audio) s.audio.pause();
+  if (s.url) {
+    URL.revokeObjectURL(s.url);
+    s.url = null;
+  }
+}
+
+// カウントアップの裏で合成を頼んでおく。カウントアップは約1.5秒なので、その間に
+// 合成が終われば停止と同時に鳴らせる。失敗は黙って諦める (表示・音に影響させない)。
+function prefetchScoutSpeech(text) {
+  stopScoutSpeech();
+  const seq = scoutSpeechSeq;
+  const entry = {
+    seq, url: null, audio: null, ready: false, playOnReady: false, failed: false,
+  };
+  scoutSpeech = entry;
+  fetch("/speak", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label: "scout-number", text, store: false }),
+  })
+    .then((r) => (r.ok ? r.blob() : Promise.reject(new Error("tts"))))
+    .then((blob) => {
+      // 待つ間に次の対象へ移った/止めた。URL はまだ作っていないので捨てるだけ。
+      if (entry.seq !== scoutSpeechSeq) return;
+      entry.url = URL.createObjectURL(blob);
+      entry.ready = true;
+      if (entry.playOnReady) playScoutSpeechNow(entry);
+    })
+    .catch(() => {
+      if (entry.seq === scoutSpeechSeq) entry.failed = true;
+    });
+}
+
+// 先読みが届いた時点の再生。二重再生を防ぐため、entry.audio があれば何もしない。
+function playScoutSpeechNow(entry) {
+  if (entry.seq !== scoutSpeechSeq || !entry.url || entry.audio) return;
+  entry.playOnReady = false;
+  const a = new Audio(entry.url);
+  entry.audio = a;
+  // 最後まで鳴り終えた分はその場で解放する。途中で止めた分は stopScoutSpeech が始末する。
+  a.addEventListener("ended", () => {
+    if (entry.url) {
+      URL.revokeObjectURL(entry.url);
+      entry.url = null;
+    }
+    if (entry.audio === a) entry.audio = null;
+    if (scoutSpeech === entry) scoutSpeech = null;
+  });
+  a.play().catch(() => {});   // 自動再生が拒否されても黙って諦める
+}
+
+// カウントアップ完了時に呼ぶ。先読みが届いていれば即再生、まだなら届いた時点で鳴らす。
+function playScoutSpeech() {
+  const entry = scoutSpeech;
+  if (!entry || entry.failed) return;
+  if (entry.ready) playScoutSpeechNow(entry);
+  else entry.playOnReady = true;
+}
+
 // 計測不能の故障表示を消す。属性は空文字を入れず、属性ごと削除する
 // (data-scout と同じ扱い。消し忘れに気づきやすくする)。
 function clearScoutFault() {
@@ -1223,6 +1299,9 @@ function stopScoutCountUp() {
     scoutAnim = null;
   }
   stopScoutSound();
+  // 測定値の読み上げも同じ停止経路で止める (選び替え・解除・見失い・モード切替・
+  // 調整入りはすべてここを通る)。遅れて届く音声も seq で捨てる。
+  stopScoutSpeech();
   scoutEl.classList.remove("on");
   scoutEl.classList.remove("above");
 }
@@ -1278,11 +1357,18 @@ function finishScoutCountUp(a) {
   sValue.textContent = reading.unmeasurable ? "計測不能" : String(reading.power);
   playScoutSettleSound(reading);
   if (reading.unmeasurable) onScoutOverflow(reading);
+  // 数値が確定してから読み上げる。計測不能は数値が無いので故障音だけにする。
+  else playScoutSpeech();
 }
 
 // 新しい対象の値を 0 から駆け上げる。前の表示・rAF・音は最初にすべて止める。
 function startScoutCountUp(reading) {
   stopScoutCountUp();
+  // カウントアップ (約1.5秒) の間に合成を終わらせる狙いで、先に音声を取りに行く。
+  // 計測不能は数値を持たないので読み上げない (故障音のみ)。
+  if (!reading.unmeasurable) {
+    prefetchScoutSpeech("戦闘力……" + PowerLevel.numberToJapanese(reading.power));
+  }
   reading.settled = false;
   reading.lost = false;
   // 表示を始める以上、解除による抑制は解けている。

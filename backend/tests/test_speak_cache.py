@@ -11,6 +11,7 @@ WAV は `wave` モジュールで作った無音の短いバイト列を使う�
 """
 from __future__ import annotations
 
+import threading
 import wave
 from io import BytesIO
 
@@ -148,3 +149,111 @@ def test_prefetch_finalize_stores_result_to_disk(clean_speak_state, monkeypatch)
     assert event.wait(timeout=5.0), "先読みワーカーが完了しなかった"
     assert label in server_mod._speak_cache
     assert speak_cache.load(label, text) is not None
+
+
+# --- store=False (測定値の読み上げ。#22 / ADR-0039 / ADR-0041) ---
+# 測定値は毎回変わるため、メモリLRU・ディスクキャッシュ・先読みジョブのどれにも
+# 触らず、毎回その場で合成する。説明ウィンドウ用の store=True は従来どおり。
+
+def test_speak_store_false_synthesizes_without_caching(clean_speak_state, cache_dir, monkeypatch):
+    data = make_wav()
+    calls = []
+
+    def fake_synthesize(text):
+        calls.append(text)
+        return data
+
+    monkeypatch.setattr(tts, "synthesize", fake_synthesize)
+
+    req = server_mod.SpeakRequest(label="scout-number", text="戦闘力……五万三千", store=False)
+    resp = server_mod.speak(req)
+
+    assert resp.body == data
+    assert calls == ["戦闘力……五万三千"]
+    # メモリLRUにもディスクにも載らない
+    assert "scout-number" not in server_mod._speak_cache
+    assert not list(cache_dir.glob("*.wav"))
+
+
+def test_speak_store_false_synthesizes_every_call(clean_speak_state, monkeypatch):
+    data = make_wav()
+    calls = []
+    monkeypatch.setattr(tts, "synthesize", lambda text: calls.append(text) or data)
+
+    req = server_mod.SpeakRequest(label="scout-number", text="戦闘力……十五", store=False)
+    server_mod.speak(req)
+    server_mod.speak(req)
+
+    # 2回目もメモリキャッシュから返さず、必ず合成し直す
+    assert len(calls) == 2
+    assert "scout-number" not in server_mod._speak_cache
+
+
+def test_speak_store_false_ignores_memory_cache_and_prefetch_job(
+        clean_speak_state, monkeypatch):
+    old = make_wav(nframes=40)
+    fresh = make_wav(nframes=120)
+    # 同じ label の別音声がメモリにあり、未完了の先読みジョブも待っている状態を作る。
+    server_mod._speak_cache["scout-number"] = old
+    server_mod._speak_jobs["scout-number"] = threading.Event()
+    monkeypatch.setattr(tts, "synthesize", lambda text: fresh)
+
+    req = server_mod.SpeakRequest(label="scout-number", text="戦闘力……百", store=False)
+    resp = server_mod.speak(req)
+
+    # キャッシュにも先読みジョブにも引っかからず、新しい音声を返す
+    assert resp.body == fresh
+    assert server_mod._speak_cache["scout-number"] == old
+    assert not server_mod._speak_jobs["scout-number"].is_set()
+
+
+def test_speak_store_false_rejects_empty_text(clean_speak_state):
+    req = server_mod.SpeakRequest(label="scout-number", text="   ", store=False)
+    with pytest.raises(server_mod.HTTPException) as exc:
+        server_mod.speak(req)
+    assert exc.value.status_code == 400
+
+
+def test_speak_store_false_ignores_disk_cache(clean_speak_state, cache_dir, monkeypatch):
+    old = make_wav(nframes=40)
+    fresh = make_wav(nframes=120)
+    # 同じラベル・同じ本文がディスクに載っていても、store=False は読みに行かない。
+    speak_cache.store("scout-number", "戦闘力……五万三千", old)
+    monkeypatch.setattr(tts, "synthesize", lambda text: fresh)
+
+    req = server_mod.SpeakRequest(
+        label="scout-number", text="戦闘力……五万三千", store=False,
+    )
+    resp = server_mod.speak(req)
+
+    assert resp.body == fresh
+    assert speak_cache.load("scout-number", "戦闘力……五万三千") == old
+
+
+def test_speak_store_false_maps_tts_unavailable_to_503(clean_speak_state, monkeypatch):
+    def fail_synthesize(text):
+        raise tts.TTSUnavailable("VOICEVOX に接続できません")
+
+    monkeypatch.setattr(tts, "synthesize", fail_synthesize)
+
+    req = server_mod.SpeakRequest(label="scout-number", text="戦闘力……一", store=False)
+    with pytest.raises(server_mod.HTTPException) as exc:
+        server_mod.speak(req)
+    assert exc.value.status_code == 503
+
+
+def test_speak_store_true_default_still_caches(clean_speak_state, cache_dir, monkeypatch):
+    """store を省略した従来の呼び出しは、今までどおりキャッシュに載る(回帰確認)。"""
+    data = make_wav()
+    calls = []
+    monkeypatch.setattr(tts, "synthesize", lambda text: calls.append(text) or data)
+
+    req = server_mod.SpeakRequest(label="cup", text="本文")
+    assert req.store is True
+    server_mod.speak(req)
+    server_mod.speak(req)
+
+    assert len(calls) == 1
+    assert server_mod._speak_cache["cup"] == data
+    assert speak_cache.load("cup", "本文") == data
+    assert len(list(cache_dir.glob("*.wav"))) == 1

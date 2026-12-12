@@ -172,6 +172,54 @@
     return 0;
   }
 
+  // --- 数値の日本語読み (#22) -------------------------------------------------
+  // 読み上げ用に 123456 を「十二万三千四百五十六」へ直す。表示は算用数字のまま。
+  // VOICEVOX が算用数字を自然に読むかは未確認のため、読みを固定できる漢数字に
+  // しておく (ADR-0041 の「未確認」)。
+  const KANJI_DIGITS = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+  const SMALL_UNITS = ["", "十", "百", "千"];
+  // 4桁ごとの単位。値は Number.MAX_SAFE_INTEGER (約9000兆) までなので京までで足りる。
+  const BIG_UNITS = ["", "万", "億", "兆", "京"];
+
+  // 0〜9999 を漢数字にする。十・百・千の位の「一」は書かない (110 → 百十、15 → 十五)。
+  // 例: 1500 → 千五百、1150 → 千百五十、1050 → 千五十。
+  function fourDigitToJapanese(value) {
+    let out = "";
+    for (let place = 3; place >= 0; place--) {
+      const digit = Math.floor(value / Math.pow(10, place)) % 10;
+      if (digit === 0) continue;
+      // 位が付く 1 は「いち」を読まない (百十・千百十)。一の位の 1 だけ「一」と書く。
+      if (place > 0 && digit === 1) out += SMALL_UNITS[place];
+      else out += KANJI_DIGITS[digit] + SMALL_UNITS[place];
+    }
+    return out;
+  }
+
+  // 整数を漢数字の読みへ直す。0 は「零」、負数は「マイナス」を前置する。
+  // 小数は切り捨てる (戦闘力は整数だが、呼び出し側の取り違えで壊れないように)。
+  function numberToJapanese(n) {
+    const value = Math.trunc(Number(n));
+    // 数値でないものは読みようがない。空文字を返し、呼び出し側で読み上げを諦める。
+    if (!Number.isFinite(value)) return "";
+    if (value === 0) return "零";
+    if (value < 0) return "マイナス" + numberToJapanese(-value);
+
+    // 下の4桁から順に 万・億・兆… を当てる。0 の桁は読み飛ばす。
+    const groups = [];
+    let rest = value;
+    while (rest > 0) {
+      groups.push(rest % 10000);
+      rest = Math.floor(rest / 10000);
+    }
+    let out = "";
+    for (let i = groups.length - 1; i >= 0; i--) {
+      if (groups[i] === 0) continue;
+      // 京より上は安全な整数の範囲では現れない。万一来ても落ちないよう単位を空にする。
+      out += fourDigitToJapanese(groups[i]) + (BIG_UNITS[i] || "");
+    }
+    return out;
+  }
+
   function drawAnimalPower(label, box) {
     // 表に無いラベル (mouse や物体) は測定対象外。
     if (!Object.prototype.hasOwnProperty.call(ANIMAL_POWER, label)) return null;
@@ -229,6 +277,7 @@
     isMeasurable,
     humanClassOf,
     tierOfPower,
+    numberToJapanese,
     drawAnimalPower,
     drawHumanPower,
   };
