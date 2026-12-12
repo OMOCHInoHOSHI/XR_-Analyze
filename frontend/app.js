@@ -393,9 +393,10 @@ function setMode(next) {
   clearSel();
   currentTarget = null;
   // 前のモードで引いた値も残さない。表示と音は次の WS フレームを待たず、
-  // モードが変わった時点で即座に止める (#19)。
+  // モードが変わった時点で即座に止める (#19)。解除による抑制も持ち越さない。
   stopScoutCountUp();
   scoutReading = null;
+  scoutDismissed = false;
   toast(
     next === MODE_MULTI
       ? `${MODE_LABEL[next]} ── 最大${MULTI_MAX}件`
@@ -557,6 +558,7 @@ function setCalibMode(on) {
   if (on) {
     stopScoutCountUp();
     scoutReading = null;
+    scoutDismissed = false;
   }
   calibMode = on;
   toast(
@@ -640,6 +642,9 @@ function toggleLock() {
     return;
   }
   if (sel && selLocked) {
+    // 解除は「もう測らない」意思表示。照準が同じ対象を捉え続けていても
+    // 再表示しないよう抑制してから、選択を外して描き直す (#19)。
+    dismissScoutReading();
     clearSel();
     toast(`${lockWord()}の固定を解除`);
     return;
@@ -654,6 +659,16 @@ function toggleLock() {
   selLocked = true;
   selLostAt = 0;
   clearTimeout(selGraceTimer);
+  // 解除で隠している同じ対象を固定し直したときは、値なしの固定状態にしない。
+  // 新しい値を引いてカウントアップをやり直す (測り直す操作として扱う)。
+  if (mode === MODE_SCOUT && scoutDismissed) {
+    scoutDismissed = false;
+    const next = drawScoutReading(target);
+    if (next) {
+      scoutReading = next;
+      startScoutCountUp(next);
+    }
+  }
   toast(`${lockWord()}を固定 ── ${target.label_ja || target.label}`);
   // 固定した瞬間に説明ウィンドウを出す。解除のときは出さない
   // (理由: docs/adr/0024-llm-object-explanation.md)。戦闘力測定は値と対象を
@@ -669,6 +684,8 @@ function toggleLock() {
 function onEscape() {
   if (sel) {
     const wasLocked = selLocked;
+    // 固定解除と同じく、照準が同じ対象を捉えていても再表示しない (#19)。
+    dismissScoutReading();
     clearSel();
     toast(wasLocked ? `${lockWord()}の固定を解除` : "選択を解除 ── 照準に戻ります");
   }
@@ -964,6 +981,9 @@ function visibleBoxes(dets, r) {
 // (理由: docs/adr/0041-power-level-scouter-mode.md)。値を引くのは #18、カウント
 // アップ・電子音・位置決めは #19 の担当。
 let scoutReading = null;   // { label, box, power, tier, unmeasurable, physique, lost, settled }
+// 明示的な解除 (Esc / 固定解除) の後、照準が同じ対象を捉え続けている間は
+// 読み取り値を再表示しないための抑制 (#19)。見失い (lost) では立てない。
+let scoutDismissed = false;
 
 // カウントアップは約1.5秒で 0 から測定値まで駆け上がる。計測不能は値を持たない
 // ため、上限 (SCOUT_MAX) まで駆け上がってから「計測不能」へ切り替える (#20)。
@@ -1129,6 +1149,14 @@ function onScoutOverflow(reading) {
 }
 
 // --- カウントアップと表示のライフサイクル ------------------------------------
+// 明示的な解除。測定モードのときだけ、同じ対象を照準が捉え続けていても
+// 再表示しないよう抑制する。値そのものは同じ対象の判定に使うため残す。
+function dismissScoutReading() {
+  if (mode !== MODE_SCOUT) return;
+  scoutDismissed = true;
+  stopScoutCountUp();
+}
+
 // 表示と音を止める。値 (scoutReading) は呼び出し側が決める。
 // settled はここでは立てない (選択変更・解除では確定扱いにしない)。
 function stopScoutCountUp() {
@@ -1199,6 +1227,8 @@ function startScoutCountUp(reading) {
   stopScoutCountUp();
   reading.settled = false;
   reading.lost = false;
+  // 表示を始める以上、解除による抑制は解けている。
+  scoutDismissed = false;
   const to = reading.unmeasurable ? SCOUT_MAX : reading.power;
   scoutAnim = {
     start: performance.now(),
@@ -1220,10 +1250,21 @@ function startScoutCountUp(reading) {
 // (理由: docs/adr/0028-readout-holds-the-target.md)。
 function updateScoutReading(target) {
   if (!target) {
-    // 選択解除・照準が外れた。値も捨てる。
+    // 照準が対象から外れた。値も捨て、解除による抑制も解く。
     stopScoutCountUp();
     scoutReading = null;
+    scoutDismissed = false;
     return;
+  }
+  if (scoutDismissed) {
+    if (scoutReading && isSameScoutTarget(scoutReading, target)) {
+      // 解除後も同じ対象を照準が捉えている。値は保つが表示はしない。
+      scoutReading.box = scoutBoxOf(target);
+      stopScoutCountUp();
+      return;
+    }
+    // 別の対象に変わったら抑制を解き、次の狙いから通常どおり引き直す。
+    scoutDismissed = false;
   }
   if (target._state === "lost") {
     // 値は保つが、戻るまで画面には出さない。途中で見失っても、戻ったときは
