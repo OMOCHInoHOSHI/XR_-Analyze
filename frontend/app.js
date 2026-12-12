@@ -372,6 +372,9 @@ function setMode(next) {
   // モードをまたいで選択を残すと、広域鑑定中に見えない固定状態が残るため解除する。
   clearSel();
   currentTarget = null;
+  // 前のモードで引いた値も残さない。表示は #19 からだが、切替直後の1フレームに
+  // 古い値が残らないよう明示的に落とす。
+  scoutReading = null;
   toast(
     next === MODE_MULTI
       ? `${MODE_LABEL[next]} ── 最大${MULTI_MAX}件`
@@ -929,6 +932,62 @@ function visibleBoxes(dets, r) {
   return currentTarget ? [currentTarget] : [];
 }
 
+// --- 戦闘力の抽選 (#18) ------------------------------------------------------
+// 狙っている対象に値が付いたら1回だけ引き、同じ対象を追従している間は同じ値を保つ
+// (理由: docs/adr/0041-power-level-scouter-mode.md)。表示・音・読み上げは後続の
+// issue (#19 以降) で足すので、ここでは値を持つだけで画面には出さない。
+let scoutReading = null;   // { label, box, power, tier, unmeasurable, physique }
+
+// 対象の枠だけを写し取る。_state や confidence は追従の判定に要らない。
+function scoutBoxOf(target) {
+  return { x: target.x, y: target.y, w: target.w, h: target.h };
+}
+
+// 読取値を新しく引く。人なら体格の分類ごとの確率、動物なら表の基礎値。
+// 動物で表に無いラベルは測定対象外なので null を返す (呼び出し側で値を落とす)。
+function drawScoutReading(target) {
+  const physique = PowerLevel.humanClassOf(target.label);
+  const v = physique !== null
+    ? PowerLevel.drawHumanPower(physique)
+    : PowerLevel.drawAnimalPower(target.label, target);
+  if (!v) return null;
+  return {
+    label: target.label,
+    box: scoutBoxOf(target),
+    power: v.power,
+    tier: v.tier,
+    // 人だけが計測不能を持つ。動物は必ず値が出る。
+    unmeasurable: v.unmeasurable === true,
+    // 画像での体格判定 (#24) が分類を差し替えられるよう、人が使ったキーを残す。
+    physique,
+  };
+}
+
+// 今の読取値と対象が同じものか。枠の重なりが同じ対象とみなせる範囲で、かつ
+// ラベルが同じか、両方とも人なら同じ対象として扱う。YOLOE-pf が同じ人物に
+// person と man を重ねて出す場合に、値がちらつくのを防ぐ (ADR-0041 の「未確認」)。
+function isSameScoutTarget(reading, target) {
+  if (iou(reading.box, target) < SEL_IOU_SAME) return false;
+  if (reading.label === target.label) return true;
+  return PowerLevel.humanClassOf(reading.label) !== null
+    && PowerLevel.humanClassOf(target.label) !== null;
+}
+
+// target は visibleBoxes が返した「今表示している1件」。null なら値も落とす。
+function updateScoutReading(target) {
+  if (!target) {
+    scoutReading = null;
+    return;
+  }
+  if (scoutReading && isSameScoutTarget(scoutReading, target)) {
+    // 同じ対象を追従している間は、最初に引いた値を保つ。枠だけ今の位置へ合わせる。
+    scoutReading.box = scoutBoxOf(target);
+    return;
+  }
+  // 別の対象へ狙い直したら引き直す (同一人物の識別はできないため)。
+  scoutReading = drawScoutReading(target);
+}
+
 // 枠の要素は作り直さず使い回す (理由: docs/adr/0014-box-theme-and-dom-reuse.md)
 // 子要素は [label, d1, d2] の順で固定し、余った枠は display:none で隠す。
 // 使い回すのは「n番目の枠」であって物体ではないため、広域鑑定では同じスロットが
@@ -955,6 +1014,10 @@ function render(payload) {
   lastPayload = payload;
   const r = viewRect();
   const boxes = visibleBoxes(payload.detections, r);
+  // 戦闘力測定のときだけ、狙っている対象の値を1回引く。追従中は updateScoutReading が
+  // 前回の値を持ち越す。他のモードでは値を持たない
+  // (理由: docs/adr/0041-power-level-scouter-mode.md)。
+  updateScoutReading(mode === MODE_SCOUT ? boxes[0] || null : null);
   // 照準は単体鑑定と戦闘力測定でだけ意味を持つ(広域鑑定は中心で絞り込まない)。
   // 円盤や説明ウィンドウが中央にある間は重なるので消す。
   reticle.style.display = canSelectTarget() && !wheelOpen && !explainOpen ? "block" : "none";

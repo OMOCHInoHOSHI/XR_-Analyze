@@ -129,6 +129,27 @@
   const TIER_TRAINED = 500;
   const TIER_MASTER = 10000;
 
+  // 体格の分類ごとの階層の確率 (%)。並びは [一般人, 手練れ, 達人, 計測不能]。
+  // 段階1で使うのは baby / child / normal だけで、残り3つは画像での体格判定 (#24) が
+  // 小柄・筋肉質・巨漢を返せるようになったときのために先に用意しておく。
+  // 値は docs/adr/0041-power-level-scouter-mode.md の「判断基準の強さ: 中」の表。
+  const PHYSIQUE_PROB = Object.freeze({
+    baby: Object.freeze([93, 5, 1.5, 0.5]),
+    child: Object.freeze([85, 10, 4, 1]),
+    slim: Object.freeze([80, 14, 5, 1]),
+    normal: Object.freeze([70, 22, 6, 2]),
+    muscular: Object.freeze([40, 40, 17, 3]),
+    large: Object.freeze([35, 45, 17, 3]),
+  });
+
+  // 階層ごとの値の帯 (下端, 上端)。上端は次の階層の下端と重なる。
+  // 引くときは上端から1を引くので、実際に人が取り得る最大は 499 / 9999 / 999999。
+  const HUMAN_TIER_RANGES = Object.freeze([
+    Object.freeze([5, TIER_TRAINED]),
+    Object.freeze([TIER_TRAINED, TIER_MASTER]),
+    Object.freeze([TIER_MASTER, 1000000]),
+  ]);
+
   // 動物の値の揺らぎ。枠の面積の平方根を代表寸法とみなし、0.5 (画面の半分) で
   // 上限に達する 0.9〜1.1 の係数を掛ける。枠の大きさはカメラからの距離でも
   // 変わるため、本物の体格差ではなく「同じ動物でも多少違う」程度にとどめる。
@@ -163,13 +184,52 @@
     return { power, tier: tierOfPower(power) };
   }
 
+  // 人の値を、体格の分類ごとの確率で抽選する。rng はテスト用に差し替えられる
+  // (省略時は Math.random)。引いた値の tier は必ず tierOfPower(power) と一致する。
+  function drawHumanPower(physique, rng) {
+    // 未知の分類は、段階2で体格を判定できなかったときと同じ「標準」に倒す。
+    const resolved = Object.prototype.hasOwnProperty.call(PHYSIQUE_PROB, physique)
+      ? physique
+      : "normal";
+    const probs = PHYSIQUE_PROB[resolved];
+    const random = rng || Math.random;
+    // 表の合計は 100 だが、手で直して崩れても破綻しないよう合計で正規化する。
+    const total = probs.reduce((sum, p) => sum + p, 0);
+    // 1回目の乱数で階層を選ぶ。確率の並びがそのまま階層の番号 (0〜3) になる。
+    const roll = random() * total;
+    let acc = 0;
+    let tier = 3;   // 乱数が 1 以上を返す壊れた rng でも範囲外にならないよう計測不能に倒す
+    for (let i = 0; i < probs.length; i++) {
+      acc += probs[i];
+      if (roll < acc) { tier = i; break; }
+    }
+    // 計測不能は「振り切れ」なので値を持たない (表示と演出は #20)。
+    if (tier === 3) {
+      return { power: null, tier: 3, unmeasurable: true, physique: resolved };
+    }
+    // 0〜2 の階層は帯の中を対数で一様に引く。小さい値ほど細かく、大きい値ほど
+    // 粗く散るので、桁が上がっても帯のどこかへ均等に収まる。
+    const lo = HUMAN_TIER_RANGES[tier][0];
+    // 上端は次の階層の下端と重なる (500 / 1万)。達人の上端 100万も同じ規則で
+    // 1引いて、すべての階層を「上端を含まない」形に揃える。こうしないと 500 や
+    // 1万 が下の階層から出て、tierOfPower が選んだ階層と食い違う。
+    const hi = HUMAN_TIER_RANGES[tier][1] - 1;
+    const u = random();
+    // 対数で一様に引いた値を整数化する。上端の直近は丸めで hi を超え得るので締める。
+    const power = Math.min(hi, Math.max(lo,
+      Math.round(Math.exp(Math.log(lo) + u * (Math.log(hi) - Math.log(lo))))));
+    return { power, tier, unmeasurable: false, physique: resolved };
+  }
+
   return {
     HUMAN_LABELS,
     ANIMAL_POWER,
+    PHYSIQUE_PROB,
     TIER_NAMES,
     isMeasurable,
     humanClassOf,
     tierOfPower,
     drawAnimalPower,
+    drawHumanPower,
   };
 });
