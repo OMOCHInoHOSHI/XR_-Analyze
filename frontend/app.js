@@ -118,6 +118,9 @@ function loadMode() {
 }
 
 let mode = loadMode();
+// 直前のモードが測定なら、最初の描画から緑にする。syncScoutLook は関数宣言
+// なので、定義を setMode の近くに置いてもここから呼べる (巻き上げ)。
+syncScoutLook();
 
 // --- モードの円盤 -----------------------------------------------------------
 // 'm' で画面中央に開く。数字なら即確定、矢印はカーソルを動かして Enter で確定。
@@ -358,6 +361,19 @@ function clearSel() {
   if (explainOpen) closeExplain();
 }
 
+// 測定モード中は画面を緑の単色にする (#21)。意匠 (THEMES) ごとのCSSはそのまま
+// 残し、CSS側で #stage の色トークン (--c / --c-lock / --c-lost) だけを上書きする。
+// JSから意匠の色を書き換えると意匠を足すたびにここも直すことになるため、
+// 「今どの意匠か」とは別の属性1つで切り替える。
+// 調整モード中も mode は scout のままなので、緑はそのまま残る (対象の絞り込みと
+// 同じ扱い。円盤の「調整」は鑑定法ではないので setMode を通らない)。
+function syncScoutLook() {
+  // 抜けるときは空文字を入れず属性ごと消す。[data-scout=""] が残ると CSS の
+  // [data-scout="on"] に一致せず、消し忘れにも気づきにくい。
+  if (mode === MODE_SCOUT) stage.dataset.scout = "on";
+  else delete stage.dataset.scout;
+}
+
 function setMode(next) {
   // 選び直しただけで解除はしない。円盤を開いて確認し、そのまま確定して閉じる
   // (カーソルは今のモードから始まるので Enter の空打ちになる) のは自然な操作で、
@@ -367,6 +383,7 @@ function setMode(next) {
     return;
   }
   mode = next;
+  syncScoutLook();
   // 保存に失敗しても鑑定そのものは成立するので、読み込みと同じく黙って諦める。
   try { localStorage.setItem(MODE_KEY, mode); } catch {}
   // モードをまたいで選択を残すと、広域鑑定中に見えない固定状態が残るため解除する。

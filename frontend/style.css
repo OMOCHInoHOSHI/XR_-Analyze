@@ -444,3 +444,23 @@ html, body { margin: 0; height: 100%; background: #000; color: #0f0;
   animation: none; opacity: 1; width: 12px; height: 12px; }
 [data-theme="azure"] .box.lost .d1 { border-style: dashed; }
 @keyframes glim { 0%, 100% { opacity: .5; } 50% { opacity: 1; } }
+
+/* --- 戦闘力測定モードの緑単色 (#21) ---------------------------------------
+   測定モード中は片眼鏡型の計測器らしく緑の単色にする。意匠の選択は残し、
+   --c 系のトークンだけを上書きする。意匠の規則より後に置くのは、同じ
+   詳細度 (id + 属性) で後に書いた方を勝たせるため。 */
+#stage[data-scout="on"] {
+  --c: #00ff66;
+  --c-lock: #00ff66;
+  --c-lost: #00ff66;
+}
+/* 意匠ごとの枠の光(金・紫・白・水)は --c ではなく固定色で直接書かれている。
+   測定モード中だけ、光の色を --c に寄せる(太さ・広がりは意匠のまま)。
+   通常時は上の意匠の規則がそのまま効くので、見た目は変わらない。 */
+#stage[data-scout="on"][data-theme="grimoire"] .box { box-shadow: 0 0 10px var(--c); }
+#stage[data-scout="on"][data-theme="sigil"] .box { box-shadow: 0 0 8px var(--c); }
+#stage[data-scout="on"][data-theme="sigil"] .d1 { box-shadow: 0 0 10px var(--c); }
+#stage[data-scout="on"][data-theme="ring"] .d1 { box-shadow: 0 0 10px var(--c); }
+#stage[data-scout="on"][data-theme="ring"] .d2 { box-shadow: 0 0 6px var(--c); }
+#stage[data-scout="on"][data-theme="azure"] .d1 { box-shadow: 0 0 10px var(--c); }
+#stage[data-scout="on"][data-theme="azure"] .d2 { box-shadow: 0 0 6px var(--c); }
