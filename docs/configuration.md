@@ -35,6 +35,8 @@
 | `OLLAMA_KEEP_ALIVE` | 30m | 生成後モデルをGPUメモリに残す時間。未ロードからの1回目は実測5〜19秒かかるため長め。`0` で即解放 ([ADR-0036](adr/0036-llm-generation-latency.md)) |
 | `EXPLAIN_TIMEOUT_SEC` | 60.0 | AI説明の生成完了を待つ上限秒。コールド時は実測最大27秒 ([ADR-0036](adr/0036-llm-generation-latency.md)) |
 | `EXPLAIN_CACHE_PATH` | ./explain_cache.json | 鑑定文の永続キャッシュ保存先。起動時に読み込み、新規生成のたびに書き戻す。空文字でプロセス内キャッシュのみに戻す ([ADR-0038](adr/0038-explain-persistent-cache.md)) |
+| `VISION_MODEL` | `OLLAMA_MODEL` と同じ | 戦闘力測定の体格判定に使う画像対応モデル。画像入力を受け付けるモデルを指定する。未対応だと `/physique` が 503 になり、フロントはラベルの分類へフォールバックする ([ADR-0041](adr/0041-power-level-scouter-mode.md)) |
+| `PHYSIQUE_TIMEOUT_SEC` | 12.0 | 体格判定の完了を待つ上限秒。フロントはカウントアップ中 (約3.6秒) だけ待ち、それ以降はラベルの分類で確定する |
 | `TTS_BACKEND` | voicevox | 鑑定文の読み上げ方式。`voicevox`(VOICEVOX ENGINE) / `say`(macOS同梱コマンド) / `off`(無効) |
 | `VOICEVOX_URL` | http://localhost:50021 | VOICEVOX ENGINE の接続先 |
 | `VOICEVOX_SPEAKER` | 82 | VOICEVOX の話者ID。既定は「青山龍星」のスタイル「不機嫌」。`GET /speakers` で一覧できる |
