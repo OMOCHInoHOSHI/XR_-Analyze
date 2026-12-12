@@ -113,6 +113,17 @@
   // 階層の表示名。添字が tierOfPower の戻り値と対応する (3 は振り切れ)。
   const TIER_NAMES = Object.freeze(["一般人", "手練れ", "達人", "計測不能"]);
 
+  // 階層ごとの反応の台詞 (#23)。添字が tierOfPower の戻り値と対応する。
+  // 作品固有の決め台詞は使わず、この表の文だけを読み上げる。階層ごとに固定なので
+  // 読み上げ音声は永続キャッシュに載せてよい (理由: docs/adr/0041-power-level-scouter-mode.md)。
+  // 文の前後の間は「……」や読点を本文に含めて、そのまま VOICEVOX へ渡す。
+  const SCOUT_REACTIONS = Object.freeze([
+    "……取るに足らん",
+    "ほう、なかなかやるな",
+    "な、なんだこの数値は……!?",
+    "……計測不能だと?",
+  ]);
+
   // 人をラベルだけで体格の分類に分ける。小柄・筋肉質・巨漢は画像での判定 (#24) に
   // 任せ、ここでは赤子・子ども・標準だけを返す。
   const HUMAN_CLASS_BY_LABEL = Object.freeze({
@@ -274,6 +285,7 @@
     ANIMAL_POWER,
     PHYSIQUE_PROB,
     TIER_NAMES,
+    SCOUT_REACTIONS,
     isMeasurable,
     humanClassOf,
     tierOfPower,

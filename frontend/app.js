@@ -1184,42 +1184,59 @@ function playScoutFaultNoise() {
   scoutLater(() => playScoutNoiseBurst(0.12, SCOUT_FAULT_GAIN * 0.6), 120);
 }
 
-// --- 測定値の読み上げ (#22) --------------------------------------------------
-// カウントアップが止まったら「戦闘力……五万三千」と読み上げる。値は毎回変わるため
-// /speak へ store:false を付け、メモリ・ディスクのキャッシュに載せない
+// --- 測定値の読み上げ (#22) と階層の反応 (#23) ------------------------------
+// カウントアップが止まったら「戦闘力……五万三千」と読み上げ、続けて階層ごとの
+// 反応の台詞を読み上げる。数値は毎回変わるため /speak へ store:false を付け、
+// メモリ・ディスクのキャッシュに載せない。反応は階層ごとに固定の文なので
+// store:true でキャッシュしてよい
 // (理由: docs/adr/0039-speak-persistent-cache.md / docs/adr/0041-power-level-scouter-mode.md)。
 // 説明ウィンドウ用の speak()/speakSeq/speakAudio とは状態を分ける。両モードは
 // 排他なので、音が重なることはない。
 let scoutSpeechSeq = 0;
-let scoutSpeech = null;   // { seq, url, audio, ready, playOnReady, failed }
+// { seq, number: entry|null, reaction: entry|null, playing: "number"|"reaction"|null }
+// entry は { seq, url, audio, ready, playOnReady, failed }。数値と反応は並行して
+// 先読みし、再生は数値の ended から反応へつなぐ。
+let scoutSpeech = null;
 
-// 鳴っている測定値の音声を止め、遅れて届いた応答も捨てる。既存の stopSpeak と
-// 同じ作法で、世代番号 (seq) を進めてから pause と解放を行う。
-function stopScoutSpeech() {
-  scoutSpeechSeq++;
-  const s = scoutSpeech;
-  scoutSpeech = null;
-  if (!s) return;
-  if (s.audio) s.audio.pause();
-  if (s.url) {
-    URL.revokeObjectURL(s.url);
-    s.url = null;
+// 1本分の URL を解放する。
+function revokeScoutSpeechUrl(entry) {
+  if (entry.url) {
+    URL.revokeObjectURL(entry.url);
+    entry.url = null;
   }
 }
 
-// カウントアップの裏で合成を頼んでおく。カウントアップは約1.5秒なので、その間に
-// 合成が終われば停止と同時に鳴らせる。失敗は黙って諦める (表示・音に影響させない)。
-function prefetchScoutSpeech(text) {
-  stopScoutSpeech();
-  const seq = scoutSpeechSeq;
+// 1本分の音声を止めて解放する。停止経路と再生待ちの取り消しで使う。
+function stopScoutSpeechEntry(entry) {
+  entry.playOnReady = false;
+  if (entry.audio) {
+    entry.audio.pause();
+    entry.audio = null;
+  }
+  revokeScoutSpeechUrl(entry);
+}
+
+// 鳴っている数値と反応の音声を両方止め、遅れて届いた応答も捨てる。既存の
+// stopSpeak と同じ作法で、世代番号 (seq) を進めてから pause と解放を行う。
+function stopScoutSpeech() {
+  scoutSpeechSeq++;
+  const group = scoutSpeech;
+  scoutSpeech = null;
+  if (!group) return;
+  if (group.number) stopScoutSpeechEntry(group.number);
+  if (group.reaction) stopScoutSpeechEntry(group.reaction);
+}
+
+// 1本分の合成を先読みする。カウントアップは約1.5秒なので、その間に合成が終われば
+// 停止と同時に鳴らせる。失敗は黙って諦める (表示・音に影響させない)。
+function fetchScoutSpeechEntry(seq, slot, label, text, store) {
   const entry = {
     seq, url: null, audio: null, ready: false, playOnReady: false, failed: false,
   };
-  scoutSpeech = entry;
   fetch("/speak", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ label: "scout-number", text, store: false }),
+    body: JSON.stringify({ label, text, store }),
   })
     .then((r) => (r.ok ? r.blob() : Promise.reject(new Error("tts"))))
     .then((blob) => {
@@ -1230,34 +1247,111 @@ function prefetchScoutSpeech(text) {
       if (entry.playOnReady) playScoutSpeechNow(entry);
     })
     .catch(() => {
-      if (entry.seq === scoutSpeechSeq) entry.failed = true;
+      if (entry.seq !== scoutSpeechSeq) return;
+      entry.failed = true;
+      entry.playOnReady = false;
+      const group = scoutSpeech;
+      if (!group || group.seq !== entry.seq) return;
+      // 数値が取れなかったら、数値を待たずに反応だけを鳴らす。
+      // 反応が取れなかったら、待っていた再生を終える。
+      if (slot === "number" && group.playing === "number" && !entry.audio) {
+        playScoutReaction(group);
+      } else if (slot === "reaction" && group.playing === "reaction" && !entry.audio) {
+        finishScoutSpeech(group);
+      }
     });
+  return entry;
+}
+
+// カウントアップの裏で数値と反応を並行して頼んでおく。計測不能 (tier 3) は
+// 数値を持たないので反応だけを取る。キャッシュに載せるのは反応の側だけ。
+function prefetchScoutSpeech(reading) {
+  stopScoutSpeech();
+  const seq = scoutSpeechSeq;
+  const group = { seq, number: null, reaction: null, playing: null };
+  scoutSpeech = group;
+  // 数値は値ごとに文が変わるので永続キャッシュに載せない。
+  if (!reading.unmeasurable) {
+    group.number = fetchScoutSpeechEntry(
+      seq, "number", "scout-number",
+      "戦闘力……" + PowerLevel.numberToJapanese(reading.power), false
+    );
+  }
+  // 反応は階層ごとに固定の文なのでキャッシュに載せる。
+  const reactionText = PowerLevel.SCOUT_REACTIONS[reading.tier];
+  if (reactionText) {
+    group.reaction = fetchScoutSpeechEntry(
+      seq, "reaction", "scout-react-" + reading.tier, reactionText, true
+    );
+  }
 }
 
 // 先読みが届いた時点の再生。二重再生を防ぐため、entry.audio があれば何もしない。
+// 数値の ended で反応へ進む。停止後は seq が変わるので、遅れて ended が
+// 発火しても反応は鳴らない。
 function playScoutSpeechNow(entry) {
-  if (entry.seq !== scoutSpeechSeq || !entry.url || entry.audio) return;
+  const group = scoutSpeech;
+  if (!group || group.seq !== scoutSpeechSeq || entry.seq !== group.seq) return;
+  if (!entry.url || entry.audio) return;
+  const stage = group.number === entry ? "number" : "reaction";
   entry.playOnReady = false;
+  group.playing = stage;
   const a = new Audio(entry.url);
   entry.audio = a;
   // 最後まで鳴り終えた分はその場で解放する。途中で止めた分は stopScoutSpeech が始末する。
   a.addEventListener("ended", () => {
-    if (entry.url) {
-      URL.revokeObjectURL(entry.url);
-      entry.url = null;
-    }
     if (entry.audio === a) entry.audio = null;
-    if (scoutSpeech === entry) scoutSpeech = null;
+    revokeScoutSpeechUrl(entry);
+    if (scoutSpeech !== group || group.seq !== scoutSpeechSeq) return;
+    if (group.playing !== stage) return;
+    if (stage === "number") playScoutReaction(group);
+    else finishScoutSpeech(group);
   });
-  a.play().catch(() => {});   // 自動再生が拒否されても黙って諦める
+  a.play().catch(() => {
+    // 自動再生が拒否されても黙って諦める。数値が鳴らせないなら反応だけに進む。
+    if (scoutSpeech !== group || group.seq !== scoutSpeechSeq) return;
+    if (group.playing !== stage || entry.audio !== a) return;
+    entry.audio = null;
+    revokeScoutSpeechUrl(entry);
+    if (stage === "number") playScoutReaction(group);
+    else finishScoutSpeech(group);
+  });
 }
 
-// カウントアップ完了時に呼ぶ。先読みが届いていれば即再生、まだなら届いた時点で鳴らす。
-function playScoutSpeech() {
-  const entry = scoutSpeech;
-  if (!entry || entry.failed) return;
+// 数値の再生が終わったら (または数値が無い・取れなかったら) 反応へ進む。
+// 反応の先読みがまだなら、届いた時点で鳴らす。
+function playScoutReaction(group) {
+  if (scoutSpeech !== group || group.seq !== scoutSpeechSeq) return;
+  group.playing = "reaction";
+  const entry = group.reaction;
+  if (!entry || entry.failed) {
+    finishScoutSpeech(group);
+    return;
+  }
   if (entry.ready) playScoutSpeechNow(entry);
   else entry.playOnReady = true;
+}
+
+// 反応まで鳴り終えた (または鳴らせなかった)。次の測定に備えて状態を空にする。
+function finishScoutSpeech(group) {
+  if (scoutSpeech !== group) return;
+  scoutSpeech = null;
+  group.playing = null;
+}
+
+// カウントアップ完了時に呼ぶ。数値の先読みが届いていれば即再生、まだなら届いた
+// 時点で鳴らし、その ended で反応へ進む。数値が無い・失敗したときは反応だけを鳴らす。
+function playScoutSpeech() {
+  const group = scoutSpeech;
+  if (!group || group.seq !== scoutSpeechSeq || group.playing) return;
+  const number = group.number;
+  if (number && !number.failed) {
+    group.playing = "number";
+    if (number.ready) playScoutSpeechNow(number);
+    else number.playOnReady = true;
+    return;
+  }
+  playScoutReaction(group);
 }
 
 // 計測不能の故障表示を消す。属性は空文字を入れず、属性ごと削除する
@@ -1357,18 +1451,17 @@ function finishScoutCountUp(a) {
   sValue.textContent = reading.unmeasurable ? "計測不能" : String(reading.power);
   playScoutSettleSound(reading);
   if (reading.unmeasurable) onScoutOverflow(reading);
-  // 数値が確定してから読み上げる。計測不能は数値が無いので故障音だけにする。
-  else playScoutSpeech();
+  // 数値が確定してから読み上げる。計測不能は数値が無いので反応の台詞だけを、
+  // 故障音と同時に鳴らす (#23)。
+  playScoutSpeech();
 }
 
 // 新しい対象の値を 0 から駆け上げる。前の表示・rAF・音は最初にすべて止める。
 function startScoutCountUp(reading) {
   stopScoutCountUp();
   // カウントアップ (約1.5秒) の間に合成を終わらせる狙いで、先に音声を取りに行く。
-  // 計測不能は数値を持たないので読み上げない (故障音のみ)。
-  if (!reading.unmeasurable) {
-    prefetchScoutSpeech("戦闘力……" + PowerLevel.numberToJapanese(reading.power));
-  }
+  // 数値と階層ごとの反応を並行して頼む (計測不能は反応だけ)。
+  prefetchScoutSpeech(reading);
   reading.settled = false;
   reading.lost = false;
   // 表示を始める以上、解除による抑制は解けている。
