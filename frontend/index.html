@@ -17,6 +17,12 @@
     <div class="rc-sub">カメラの接続を確認してください</div>
   </div>
   <div id="overlay"></div>
+  <!-- 戦闘力の読み取り値。測定モード中だけ対象の近くに出す。数値と階層は
+       JS が textContent で差し替える。 -->
+  <div id="scout">
+    <div class="s-value">0</div>
+    <div class="s-tier"></div>
+  </div>
   <div id="reticle"></div>
   <!-- モードセレクト。環と見出しだけ置き、円周上の項目は起動時に JS が MODES
        から作る (理由: docs/adr/0021-mode-wheel-with-calibration.md) -->

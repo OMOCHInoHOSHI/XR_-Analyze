@@ -34,6 +34,39 @@ html, body { margin: 0; height: 100%; background: #000; color: #0f0;
    「今は照準を見ていない」ことを示す (理由: docs/adr/0020-arrow-target-navigation.md) */
 #reticle.dim { opacity: .14; }
 
+/* --- 戦闘力の読み取り値 (#19) ----------------------------------------------
+   測定モード中だけ、対象の枠の下中央 (画面の下寄りなら枠の上) に出す。
+   位置は JS が left/top を入れ、数値と階層も JS が textContent で差し替える。
+   毎フレーム数値が変わるため aria-live は付けない。
+   色は意匠の --c だけを使い、測定モード中の緑 (#21) にもそのまま追従する。 */
+#scout { position: absolute; display: none; pointer-events: none;
+  transform: translate(-50%, 0); color: var(--c);
+  font-family: var(--face); text-align: center; }
+#scout.on { display: block; }
+/* 枠の下端が画面の下寄りにあるときは、枠の上へ出す。 */
+#scout.above { transform: translate(-50%, -100%); }
+#scout .s-value {
+  font-size: calc(38px * var(--ui-scale));
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--c);
+  text-shadow: 0 0 8px var(--c);
+  background: rgba(0, 14, 22, .6);
+  border: 1px solid var(--c);
+  padding: 2px 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  letter-spacing: .08em;
+}
+/* 階層は数値の下に小さく添える。 */
+#scout .s-tier {
+  margin-top: 2px;
+  font-size: calc(14px * var(--ui-scale));
+  letter-spacing: .18em;
+  text-align: center;
+  opacity: .85;
+}
+
 /* --- 鑑定盤 (モード表示と鑑定法の選択) ---
    色(--c)と書体(--face)は意匠から受け取るので、盤も意匠に合わせて変わる。
    鑑定盤とデバッグ行は #ui の通常フローに積む。盤の中身はテキスト差し替えで

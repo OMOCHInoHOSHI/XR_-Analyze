@@ -34,6 +34,9 @@ const explainWin = document.getElementById("explain");
 const eName = document.getElementById("e-name");
 const eBody = document.getElementById("e-body");
 const eWait = document.getElementById("e-wait");
+const scoutEl = document.getElementById("scout");
+const sValue = scoutEl.querySelector(".s-value");
+const sTier = scoutEl.querySelector(".s-tier");
 let showVideo = true;
 
 const STEP_ZOOM = 0.1;
@@ -389,8 +392,9 @@ function setMode(next) {
   // モードをまたいで選択を残すと、広域鑑定中に見えない固定状態が残るため解除する。
   clearSel();
   currentTarget = null;
-  // 前のモードで引いた値も残さない。表示は #19 からだが、切替直後の1フレームに
-  // 古い値が残らないよう明示的に落とす。
+  // 前のモードで引いた値も残さない。表示と音は次の WS フレームを待たず、
+  // モードが変わった時点で即座に止める (#19)。
+  stopScoutCountUp();
   scoutReading = null;
   toast(
     next === MODE_MULTI
@@ -548,6 +552,12 @@ function onWheelKey(e) {
 }
 
 function setCalibMode(on) {
+  // 調整中も mode は scout のままなので setMode を通らない。円盤から調整へ
+  // 入ったときも測定の表示と音を残さないよう、ここでも即座に止める (#19)。
+  if (on) {
+    stopScoutCountUp();
+    scoutReading = null;
+  }
   calibMode = on;
   toast(
     on ? "調整モード ── ←↑↓→:位置  +/-:ズーム  f/v:文字サイズ  0:リセット  s:保存  m:モード  c/Esc:終了"
@@ -949,11 +959,27 @@ function visibleBoxes(dets, r) {
   return currentTarget ? [currentTarget] : [];
 }
 
-// --- 戦闘力の抽選 (#18) ------------------------------------------------------
+// --- 戦闘力の抽選と表示 (#18 / #19) -----------------------------------------
 // 狙っている対象に値が付いたら1回だけ引き、同じ対象を追従している間は同じ値を保つ
-// (理由: docs/adr/0041-power-level-scouter-mode.md)。表示・音・読み上げは後続の
-// issue (#19 以降) で足すので、ここでは値を持つだけで画面には出さない。
-let scoutReading = null;   // { label, box, power, tier, unmeasurable, physique }
+// (理由: docs/adr/0041-power-level-scouter-mode.md)。値を引くのは #18、カウント
+// アップ・電子音・位置決めは #19 の担当。
+let scoutReading = null;   // { label, box, power, tier, unmeasurable, physique, lost, settled }
+
+// カウントアップは約1.5秒で 0 から測定値まで駆け上がる。計測不能は値を持たない
+// ため、上限 (SCOUT_MAX) まで駆け上がってから「計測不能」へ切り替える (#20)。
+// イージングは「速く上がって最後に緩む」3次曲線 (1 - (1 - t)^3)。
+const SCOUT_COUNT_MS = 1500;
+const SCOUT_MAX = 999999;
+const SCOUT_TICK_MS = 70;       // 測定中のクリック音の間隔
+const SCOUT_TICK_FREQ = 880;    // 測定中のクリック音
+const SCOUT_TICK_GAIN = 0.03;
+const SCOUT_SETTLE_GAIN = 0.05; // 確定音 (控えめ)
+
+let scoutAnim = null;      // カウントアップ中 { start, duration, to, raf, reading }
+let scoutAudio = null;     // AudioContext。最初のカウントアップで遅延生成する
+let scoutTickTimer = null; // 測定中のクリック音の setInterval
+let scoutToneTimers = [];  // 停止時に取り消す、未発火の setTimeout
+const scoutVoices = new Set();  // 鳴っているオシレータ。停止時に確実に止める
 
 // 対象の枠だけを写し取る。_state や confidence は追従の判定に要らない。
 function scoutBoxOf(target) {
@@ -990,19 +1016,249 @@ function isSameScoutTarget(reading, target) {
     && PowerLevel.humanClassOf(target.label) !== null;
 }
 
+// --- 電子音 (WebAudio で自作) ------------------------------------------------
+// 作品固有の効果音は使わず、矩形波のクリックと2音だけをその場で組み立てる。
+// AudioContext は最初のカウントアップまで作らない (起動時の音の許可を増やさない)。
+function scoutAudioContext() {
+  if (scoutAudio) return scoutAudio;
+  const Ctor = window.AudioContext || window.webkitAudioContext;
+  // 音を出せない環境では黙って諦める。表示は音に依存せず動かす。
+  if (!Ctor) return null;
+  try {
+    scoutAudio = new Ctor();
+  } catch {
+    scoutAudio = null;
+  }
+  return scoutAudio;
+}
+
+// 自動再生制限で AudioContext が止まっている間は、キー操作のたびに再開を試す。
+// 既存の keydown ハンドラとは別に1つ足し、そちらの分岐には触れない。
+function resumeScoutAudio() {
+  if (scoutAudio && scoutAudio.state === "suspended") {
+    // 再開できなくても表示は止めない。失敗は黙って捨てる。
+    scoutAudio.resume().catch(() => {});
+  }
+}
+document.addEventListener("keydown", resumeScoutAudio);
+
+// 1音を鳴らす。from と to が違えばスイープ。ゲインは立ち上がり・立ち下がりを
+// 短くランプして、ぶつっというクリックノイズを避ける。
+function playScoutTone(from, to, durMs, type, peak) {
+  const ctx = scoutAudioContext();
+  // 自動再生制限で止まっている間は予約しない。再開した瞬間に溜まった音が
+  // 一斉に鳴るのを防ぐ (次のキー操作で resume してから鳴り始める)。
+  if (!ctx || ctx.state !== "running") return;
+  try {
+    const t0 = ctx.currentTime;
+    const end = t0 + durMs / 1000;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(from, t0);
+    if (to !== from) osc.frequency.exponentialRampToValueAtTime(to, end);
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(peak, t0 + 0.005);
+    gain.gain.exponentialRampToValueAtTime(0.0001, end);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t0);
+    // 予定より少し後に止め、最後のランプが切れずに残らないようにする。
+    osc.stop(end + 0.02);
+    scoutVoices.add(osc);
+    // 鳴り終えたものは集合から外す。停止時にまとめて止める対象を増やし続けない。
+    osc.addEventListener("ended", () => scoutVoices.delete(osc));
+  } catch {
+    // ノードの生成・接続に失敗しても表示は止めない。
+  }
+}
+
+// 停止時に取り消せるよう、未発火のタイマーを控えておく。
+function scoutLater(fn, ms) {
+  const id = setTimeout(() => {
+    scoutToneTimers = scoutToneTimers.filter((t) => t !== id);
+    fn();
+  }, ms);
+  scoutToneTimers.push(id);
+}
+
+function stopScoutTick() {
+  if (scoutTickTimer !== null) {
+    clearInterval(scoutTickTimer);
+    scoutTickTimer = null;
+  }
+}
+
+// 測定中・確定音・鳴っているオシレータをすべて止める。
+function stopScoutSound() {
+  stopScoutTick();
+  for (const id of scoutToneTimers) clearTimeout(id);
+  scoutToneTimers = [];
+  for (const osc of scoutVoices) {
+    // 停止済み・停止予定済みのものに stop() を重ねても例外は握り潰す。
+    try { osc.stop(); } catch {}
+  }
+  scoutVoices.clear();
+}
+
+// 測定中のクリック音。短い矩形波を一定間隔で鳴らす。
+function startScoutTick() {
+  const ctx = scoutAudioContext();
+  if (!ctx) return;
+  resumeScoutAudio();
+  const tick = () => playScoutTone(SCOUT_TICK_FREQ, SCOUT_TICK_FREQ, 20, "square", SCOUT_TICK_GAIN);
+  tick();
+  scoutTickTimer = setInterval(tick, SCOUT_TICK_MS);
+}
+
+// 確定音。計測不能のときは上昇音の代わりに下降させて振り切れを伝える。
+// 故障のノイズ・ひび割れは #20 で足す。
+function playScoutSettleSound(reading) {
+  if (reading.unmeasurable) {
+    playScoutTone(1200, 300, 260, "sine", SCOUT_SETTLE_GAIN);
+    return;
+  }
+  playScoutTone(1320, 1320, 70, "square", SCOUT_SETTLE_GAIN);
+  scoutLater(() => playScoutTone(1760, 1760, 90, "square", SCOUT_SETTLE_GAIN), 80);
+}
+
+// #19 では「計測不能」の表示を維持するだけ。#20 がこの関数を拡張し、
+// ノイズ・ひび割れ・故障音を足す。
+function onScoutOverflow(reading) {
+  // #20 がノイズ・ひび割れ・故障音を足す
+}
+
+// --- カウントアップと表示のライフサイクル ------------------------------------
+// 表示と音を止める。値 (scoutReading) は呼び出し側が決める。
+// settled はここでは立てない (選択変更・解除では確定扱いにしない)。
+function stopScoutCountUp() {
+  if (scoutAnim) {
+    cancelAnimationFrame(scoutAnim.raf);
+    scoutAnim = null;
+  }
+  stopScoutSound();
+  scoutEl.classList.remove("on");
+  scoutEl.classList.remove("above");
+}
+
+// 見失いから戻ったときなど、カウントアップも音もやり直さず最終値だけを出す。
+function showSettledScout(reading) {
+  stopScoutCountUp();
+  reading.settled = true;
+  sValue.textContent = reading.unmeasurable ? "計測不能" : String(reading.power);
+  sTier.textContent = PowerLevel.TIER_NAMES[reading.tier];
+  scoutEl.classList.add("on");
+  renderScoutReadout();
+}
+
+// 枠の下中央 (枠の下端が画面の約72%より下なら枠の上) へ読み取り値を置く。
+// 毎フレーム位置だけを更新し、textContent には触らない (数値はカウントアップ側)。
+function renderScoutReadout() {
+  if (!scoutReading || !scoutEl.classList.contains("on")) return;
+  const r = viewRect();
+  const box = scoutReading.box;
+  const W = stage.clientWidth;
+  // 画面端で欠けないよう、中心を左右 80px の内側に収める。
+  const x = Math.min(Math.max(r.x + (box.x + box.w / 2) * r.w, 80), W - 80);
+  const below = r.y + (box.y + box.h) * r.h;
+  const above = below > stage.clientHeight * 0.72;
+  const y = above ? r.y + box.y * r.h - 8 : below + 8;
+  scoutEl.classList.toggle("above", above);
+  scoutEl.style.left = x + "px";
+  scoutEl.style.top = y + "px";
+}
+
+function scoutCountFrame(now) {
+  const a = scoutAnim;
+  if (!a) return;
+  const t = Math.min(1, Math.max(0, (now - a.start) / a.duration));
+  // 速く上がって最後に緩む。t=0 で 0、t=1 で to になる単調増加。
+  const eased = 1 - Math.pow(1 - t, 3);
+  sValue.textContent = String(Math.round(a.to * eased));
+  if (t < 1) {
+    a.raf = requestAnimationFrame(scoutCountFrame);
+    return;
+  }
+  finishScoutCountUp(a);
+}
+
+function finishScoutCountUp(a) {
+  scoutAnim = null;
+  a.raf = 0;
+  // クリック音だけを止める。これから鳴らす確定音のタイマーは消さない。
+  stopScoutTick();
+  const reading = a.reading;
+  reading.settled = true;
+  sValue.textContent = reading.unmeasurable ? "計測不能" : String(reading.power);
+  playScoutSettleSound(reading);
+  if (reading.unmeasurable) onScoutOverflow(reading);
+}
+
+// 新しい対象の値を 0 から駆け上げる。前の表示・rAF・音は最初にすべて止める。
+function startScoutCountUp(reading) {
+  stopScoutCountUp();
+  reading.settled = false;
+  reading.lost = false;
+  const to = reading.unmeasurable ? SCOUT_MAX : reading.power;
+  scoutAnim = {
+    start: performance.now(),
+    duration: SCOUT_COUNT_MS,
+    to,
+    reading,
+    raf: 0,
+  };
+  sValue.textContent = "0";
+  sTier.textContent = PowerLevel.TIER_NAMES[reading.tier];
+  scoutEl.classList.add("on");
+  renderScoutReadout();
+  scoutAnim.raf = requestAnimationFrame(scoutCountFrame);
+  startScoutTick();
+}
+
 // target は visibleBoxes が返した「今表示している1件」。null なら値も落とす。
+// 見失い中は表示と音だけ止め、猶予内に戻ったら最終値を出し直す
+// (理由: docs/adr/0028-readout-holds-the-target.md)。
 function updateScoutReading(target) {
   if (!target) {
+    // 選択解除・照準が外れた。値も捨てる。
+    stopScoutCountUp();
     scoutReading = null;
+    return;
+  }
+  if (target._state === "lost") {
+    // 値は保つが、戻るまで画面には出さない。途中で見失っても、戻ったときは
+    // 最終値から出す (カウントアップも音もやり直さない)。
+    if (scoutReading && isSameScoutTarget(scoutReading, target)) {
+      scoutReading.box = scoutBoxOf(target);
+      scoutReading.lost = true;
+      scoutReading.settled = true;
+    } else {
+      scoutReading = null;
+    }
+    stopScoutCountUp();
     return;
   }
   if (scoutReading && isSameScoutTarget(scoutReading, target)) {
     // 同じ対象を追従している間は、最初に引いた値を保つ。枠だけ今の位置へ合わせる。
     scoutReading.box = scoutBoxOf(target);
+    if (scoutReading.lost) {
+      // 猶予内に戻った。最終値を即座に出し直す (カウントアップも音もやり直さない)。
+      scoutReading.lost = false;
+      showSettledScout(scoutReading);
+    }
     return;
   }
-  // 別の対象へ狙い直したら引き直す (同一人物の識別はできないため)。
-  scoutReading = drawScoutReading(target);
+  // 別の対象へ狙い直したら引き直し、頭からカウントアップする
+  // (同一人物の識別はできないため)。
+  const next = drawScoutReading(target);
+  scoutReading = next;
+  if (!next) {
+    // 測定対象外 (visibleBoxes が絞っているので通常は起きない)。
+    stopScoutCountUp();
+    return;
+  }
+  next.lost = false;
+  startScoutCountUp(next);
 }
 
 // 枠の要素は作り直さず使い回す (理由: docs/adr/0014-box-theme-and-dom-reuse.md)
@@ -1033,8 +1289,9 @@ function render(payload) {
   const boxes = visibleBoxes(payload.detections, r);
   // 戦闘力測定のときだけ、狙っている対象の値を1回引く。追従中は updateScoutReading が
   // 前回の値を持ち越す。他のモードでは値を持たない
-  // (理由: docs/adr/0041-power-level-scouter-mode.md)。
-  updateScoutReading(mode === MODE_SCOUT ? boxes[0] || null : null);
+  // (理由: docs/adr/0041-power-level-scouter-mode.md)。調整中も mode は scout の
+  // ままなので、ここで止めて測定の表示と音を再開させない (#19)。
+  updateScoutReading(mode === MODE_SCOUT && !calibMode ? boxes[0] || null : null);
   // 照準は単体鑑定と戦闘力測定でだけ意味を持つ(広域鑑定は中心で絞り込まない)。
   // 円盤や説明ウィンドウが中央にある間は重なるので消す。
   reticle.style.display = canSelectTarget() && !wheelOpen && !explainOpen ? "block" : "none";
@@ -1079,6 +1336,8 @@ function render(payload) {
   pMsg.style.display = msg ? "block" : "none";
   // モードが変わればカーソルと「現在」の印もずれるので、盤も描き直す。
   renderWheel();
+  // 読み取り値は枠に追従させる。カウントアップ中も毎フレームここで位置だけ直す。
+  renderScoutReadout();
 
   // --- デバッグ行 ---
   const v = payload.view;
