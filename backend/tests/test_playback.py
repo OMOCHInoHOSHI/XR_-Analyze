@@ -166,3 +166,31 @@ def test_speak_play_is_501_when_the_player_fails_to_start(monkeypatch):
     monkeypatch.setattr(server, "_speech_audio", lambda req: b"wav")
     r = TestClient(server.app).post("/speak/play", json=BODY)
     assert r.status_code == 501
+
+
+# --- 戦闘力測定の読み上げ (数値 → 反応を 1 本にして鳴らす) ---------------------
+
+
+def test_join_wavs_concatenates_with_gap():
+    a = make_wav(0.1)
+    b = make_wav(0.1)
+    joined = playback.join_wavs([a, b], gap_sec=0.2)
+    with wave.open(BytesIO(joined), "rb") as w:
+        assert w.getframerate() == 8000
+        # 0.1 + 0.2 (無音) + 0.1 秒
+        assert w.getnframes() == int(0.4 * 8000)
+
+
+def test_join_wavs_skips_other_format_and_broken_data():
+    a = make_wav(0.1)
+    other_rate = make_wav(0.1, framerate=16000)
+    joined = playback.join_wavs([a, other_rate, b"not a wav"])
+    with wave.open(BytesIO(joined), "rb") as w:
+        assert w.getnframes() == int(0.1 * 8000)
+
+
+def test_join_wavs_raises_when_nothing_to_join():
+    with pytest.raises(ValueError):
+        playback.join_wavs([b"broken"])
+    with pytest.raises(ValueError):
+        playback.join_wavs([])

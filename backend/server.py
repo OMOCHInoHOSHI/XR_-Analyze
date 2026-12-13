@@ -17,6 +17,7 @@
   POST /calib/save  -> 現在の調整値をファイルへ保存 (次回起動時に自動で復元)
   POST /explain     -> 物体ラベルから日本語の説明文を生成 (Ollama のローカルLLM)
   POST /speak       -> 鑑定文の読み上げ音声(WAV)を返す (VOICEVOX / macOS の say)
+  POST /physique    -> 切り抜き画像から人物の体格を6分類する (段階2・Ollama の画像対応LLM)
   WS   /voice       -> 音声コマンド: マイクの音量と聞き取った言葉を配信 (最後に開いた画面だけ)
   POST /shutdown    -> アプリを終了する (音声の「終了」。この PC からの要求だけ受け付ける)
 
@@ -48,6 +49,7 @@ from . import calib_store, config, devices, models, playback, speak_cache, start
 # `explain` で、モジュール名とかぶるため(ハンドラ定義でグローバルの
 # `explain` がハンドラ関数自身に上書きされてしまう)。
 from . import explain as explain_mod
+from . import physique as physique_mod
 from .detector import Detector
 from .paths import DATA_DIR, FROZEN, RESOURCE_DIR
 from .pipeline import Pipeline
@@ -571,6 +573,14 @@ class SpeakRequest(BaseModel):
 
     label: str
     text: str
+    # 測定値の読み上げのように、本文が毎回変わる音声は保存したくない。
+    # False にするとメモリLRU・ディスクキャッシュ・先読みジョブのどれも使わない
+    # (理由: docs/adr/0039-speak-persistent-cache.md / docs/adr/0052-power-level-scouter-mode.md)。
+    store: bool = True
+
+
+# store=False (測定値の読み上げ) の同時合成数の上限。
+_number_speak_slots = threading.Semaphore(2)
 
 
 # 読み上げをこの PC のスピーカーで鳴らす係 (理由: docs/adr/0051-server-side-speech-playback.md)。
@@ -608,6 +618,88 @@ def speak_play(req: SpeakRequest, request: Request):
     return {"played": played}
 
 
+class ScoutSpeechItem(BaseModel):
+    label: str
+    text: str
+    store: bool = True
+
+
+class ScoutSpeechPrepare(BaseModel):
+    """戦闘力測定の読み上げ (数値 → 反応) を、先に用意しておく依頼。id は画面側が決める。"""
+
+    id: str
+    items: list[ScoutSpeechItem]
+
+
+class ScoutSpeechPlay(BaseModel):
+    id: str
+
+
+# 用意中・用意済みの測定読み上げ。id -> {"done": Event, "wav": bytes | None}。古いものから捨てる。
+_scout_speech_jobs: "OrderedDict[str, dict]" = OrderedDict()
+_scout_speech_lock = threading.Lock()
+_SCOUT_SPEECH_KEEP = 4
+
+
+def _prepare_scout_speech(job: dict, items: list[ScoutSpeechItem]) -> None:
+    """各文を合成して 1 本の WAV につなぐ。1 文が失敗しても、取れた文だけで鳴らす。"""
+    try:
+        parts = []
+        for it in items:
+            try:
+                parts.append(_speech_audio(SpeakRequest(label=it.label, text=it.text, store=it.store)))
+            except HTTPException:
+                continue
+        if parts:
+            job["wav"] = playback.join_wavs(parts)
+    except Exception:
+        job["wav"] = None
+    finally:
+        job["done"].set()
+
+
+@app.post("/speak/scout/prepare")
+def speak_scout_prepare(req: ScoutSpeechPrepare, request: Request):
+    """
+    戦闘力測定の数値と反応の台詞を、カウントアップの間に裏で合成しておく。
+    鳴らすのは /speak/scout/play (理由: docs/adr/0052-power-level-scouter-mode.md)。
+    """
+    _require_loopback(request, "この PC からだけ鳴らせます")
+    if not _player.available:
+        raise HTTPException(status_code=501, detail="この環境ではサーバで鳴らせません")
+    if not req.items:
+        raise HTTPException(status_code=400, detail="読み上げる文がありません")
+    job = {"done": threading.Event(), "wav": None}
+    with _scout_speech_lock:
+        _scout_speech_jobs[req.id] = job
+        while len(_scout_speech_jobs) > _SCOUT_SPEECH_KEEP:
+            _scout_speech_jobs.popitem(last=False)
+    threading.Thread(target=_prepare_scout_speech, args=(job, req.items), daemon=True).start()
+    return {"status": "ok"}
+
+
+@app.post("/speak/scout/play")
+def speak_scout_play(req: ScoutSpeechPlay, request: Request):
+    """用意した測定の読み上げをこの PC のスピーカーで鳴らす。鳴らし始めたら played: true。"""
+    _require_loopback(request, "この PC からだけ鳴らせます")
+    if not _player.available:
+        raise HTTPException(status_code=501, detail="この環境ではサーバで鳴らせません")
+    with _scout_speech_lock:
+        job = _scout_speech_jobs.pop(req.id, None)
+    if job is None:
+        return {"played": False}
+    token = _player.begin()
+    job["done"].wait(timeout=config.TTS_TIMEOUT_SEC * 2)
+    wav = job["wav"]
+    if wav is None:
+        return {"played": False}
+    try:
+        played = _player.play(wav, token)
+    except (playback.PlaybackUnavailable, OSError) as e:
+        raise HTTPException(status_code=501, detail=f"サーバで鳴らせません: {e}") from e
+    return {"played": played}
+
+
 @app.post("/speak/stop")
 def speak_stop(request: Request):
     """サーバで鳴らしている読み上げを止める (用意中のものも鳴らさない)。"""
@@ -630,7 +722,27 @@ def _speech_audio(req: SpeakRequest) -> bytes:
     キャッシュ(backend/speak_cache.py)を試す。本文のハッシュも一致していれば
     合成をスキップしてそのまま返せる(理由: docs/adr/0039-speak-persistent-cache.md)。
     退避路・先読みで新たに合成した結果はディスクにも書き、次回以降に備える。
+
+    store=False は測定値の読み上げ用で、値が毎回変わるため永続キャッシュに
+    載せない (docs/adr/0039-speak-persistent-cache.md /
+    docs/adr/0052-power-level-scouter-mode.md)。この場合はメモリLRU・ディスク
+    キャッシュ・先読みジョブのいずれも読まず・書かず、毎回その場で合成して
+    そのまま返す。
     """
+    if not req.store:
+        # 測定値は再訪しない (毎回抽選し直す) ため、キャッシュは一度も引かない。
+        # 先読みジョブは鑑定文単位の仕組みなので、数値の本文では待たない。
+        text = req.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="読み上げる文がありません")
+        try:
+            # 同時合成数を絞り、素早い再ターゲットで VOICEVOX が詰まるのを防ぐ。
+            with _number_speak_slots:
+                data = tts.synthesize(text)
+        except tts.TTSUnavailable as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+        return Response(content=data, media_type="audio/wav")
+
     with _speak_lock:
         cached = _speak_cache.get(req.label)
         if cached is not None:
@@ -669,6 +781,67 @@ def _speech_audio(req: SpeakRequest) -> bytes:
         _trim_speak_cache()
     speak_cache.store(req.label, text, data)
     return data
+
+
+# 画像推論 (Ollama VISION_MODEL) の直列化ロック。同時に複数の体格判定が走って
+# VRAM を奪い合わないようにする。snapshot() はロックの外で取ってよい。
+_physique_lock = threading.Lock()
+# 最新の要求番号。ロック待ちの間に新しい要求が来た古い要求は推論せず捨てる。
+_physique_seq_lock = threading.Lock()
+_physique_latest = 0
+
+
+class PhysiqueBox(BaseModel):
+    """正規化座標 (0〜1、左上原点) の検出枠。"""
+
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+class PhysiqueRequest(BaseModel):
+    """体格判定の対象枠。切り抜きはサーバ側の最新フレームから作る。"""
+
+    box: PhysiqueBox
+
+
+def _clamp01(v: float) -> float:
+    return min(1.0, max(0.0, float(v)))
+
+
+@app.post("/physique")
+def physique(req: PhysiqueRequest):
+    """
+    段階2。切り抜きはサーバの最新フレームから作る。失敗時はフロントが段階1へフォールバックする。
+    """
+    if req.box.w <= 0 or req.box.h <= 0:
+        raise HTTPException(status_code=400, detail="枠の幅と高さは正の値が必要です")
+    if pipeline is None:
+        raise HTTPException(status_code=503, detail="映像がありません")
+    _, frame, _ = pipeline.snapshot()
+    if frame is None:
+        raise HTTPException(status_code=503, detail="映像がありません")
+
+    clamped_box = (
+        _clamp01(req.box.x),
+        _clamp01(req.box.y),
+        _clamp01(req.box.w),
+        _clamp01(req.box.h),
+    )
+    global _physique_latest
+    with _physique_seq_lock:
+        _physique_latest += 1
+        my_seq = _physique_latest
+    try:
+        with _physique_lock:
+            # 待つ間に新しい要求が来ていたら、この要求は中断済みとみなして推論しない。
+            if my_seq != _physique_latest:
+                raise HTTPException(status_code=503, detail="新しい要求に置き換えられました")
+            key = physique_mod.classify(frame, clamped_box)
+    except physique_mod.PhysiqueUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    return {"physique": key}
 
 
 @app.websocket("/ws")

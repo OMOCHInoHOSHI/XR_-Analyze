@@ -12,12 +12,14 @@
 """
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import wave
 
 
 class PlaybackUnavailable(Exception):
@@ -57,6 +59,41 @@ class _Winsound:
 
         winsound.PlaySound(None, 0)   # 鳴っている音を止める
         _remove(path)
+
+
+def join_wavs(parts: list[bytes], gap_sec: float = 0.2) -> bytes:
+    """
+    同じ形式の WAV を、間に無音を挟んで 1 つにつなぐ (戦闘力の数値と反応の台詞を 1 回で鳴らす用)。
+
+    形式 (チャンネル数・幅・周波数) が最初の 1 本と違うものは読み飛ばす。
+    つなげるものが無ければ ValueError。
+    """
+    params = None
+    frames: list[bytes] = []
+    for raw in parts:
+        try:
+            with wave.open(io.BytesIO(raw), "rb") as w:
+                p = w.getparams()
+                key = (p.nchannels, p.sampwidth, p.framerate)
+                if params is None:
+                    params = key
+                elif key != params:
+                    continue
+                if frames:
+                    n = int(params[2] * gap_sec) * params[0] * params[1]
+                    frames.append(b"\x00" * n)
+                frames.append(w.readframes(w.getnframes()))
+        except (wave.Error, EOFError):
+            continue
+    if params is None:
+        raise ValueError("つなげる音声がありません")
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(params[0])
+        w.setsampwidth(params[1])
+        w.setframerate(params[2])
+        w.writeframes(b"".join(frames))
+    return out.getvalue()
 
 
 def _write_temp(wav: bytes) -> str:

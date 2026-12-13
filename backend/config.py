@@ -257,6 +257,13 @@ OLLAMA_KEEP_ALIVE: str = os.environ.get("OLLAMA_KEEP_ALIVE", "30m")
 # (実測: docs/adr/0036-llm-generation-latency.md)。
 EXPLAIN_TIMEOUT_SEC: float = _float("EXPLAIN_TIMEOUT_SEC", 60.0)
 
+# 画像入力に対応した Ollama のモデル名。未対応だと /physique が 503 になり、
+# フロントは段階1へフォールバックする。既定は鑑定文と同じモデル。
+VISION_MODEL: str = os.environ.get("VISION_MODEL", OLLAMA_MODEL).strip() or OLLAMA_MODEL
+# 画像判定の待ち時間の上限。フロントはカウントアップ中（約3.6秒）だけ待ち、
+# それ以降は段階1の結果で確定する。
+PHYSIQUE_TIMEOUT_SEC: float = _float("PHYSIQUE_TIMEOUT_SEC", 12.0)
+
 # 全ラベル分の鑑定文を事前生成して溜めておく永続キャッシュの保存先(JSON)。
 # COCO/LVISの語彙は有限なので、あらかじめ全件生成しておけばウォーム時でも
 # 約2秒かかる生成(docs/adr/0036-llm-generation-latency.md)を待たずに済む。
