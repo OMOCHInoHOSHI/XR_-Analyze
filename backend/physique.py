@@ -6,7 +6,7 @@ Ollama の画像対応モデルへ問い合わせ、6分類 (巨漢 / 筋肉質 
 から1つ選ばせる。失敗・時間切れは PhysiqueUnavailable を投げ、呼び出し側が 503 を
 返してフロントを段階1 (ラベルのみによる分類) へフォールバックさせる。
 
-仕様の根拠: docs/adr/0041-power-level-scouter-mode.md
+仕様の根拠: docs/adr/0052-power-level-scouter-mode.md
 """
 from __future__ import annotations
 

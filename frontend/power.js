@@ -1,6 +1,6 @@
 // 人と動物の「戦闘力」を決める純粋ロジック。測定モードの統合 (#16) と表示 (#19) から使う。
 // ブラウザではグローバル PowerLevel、Node では require した結果が同じオブジェクトになる。
-// 値の決め方と階層の帯は docs/adr/0041-power-level-scouter-mode.md を参照。
+// 値の決め方と階層の帯は docs/adr/0052-power-level-scouter-mode.md を参照。
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) {
@@ -115,7 +115,7 @@
 
   // 階層ごとの反応の台詞 (#23)。添字が tierOfPower の戻り値と対応する。
   // 作品固有の決め台詞は使わず、この表の文だけを読み上げる。階層ごとに固定なので
-  // 読み上げ音声は永続キャッシュに載せてよい (理由: docs/adr/0041-power-level-scouter-mode.md)。
+  // 読み上げ音声は永続キャッシュに載せてよい (理由: docs/adr/0052-power-level-scouter-mode.md)。
   // 文の前後の間は「……」や読点を本文に含めて、そのまま VOICEVOX へ渡す。
   const SCOUT_REACTIONS = Object.freeze([
     "……取るに足らん",
@@ -143,7 +143,7 @@
   // 体格の分類ごとの階層の確率 (%)。並びは [一般人, 手練れ, 達人, 計測不能]。
   // 段階1で使うのは baby / child / normal だけで、残り3つは画像での体格判定 (#24) が
   // 小柄・筋肉質・巨漢を返せるようになったときのために先に用意しておく。
-  // 値は docs/adr/0041-power-level-scouter-mode.md の「判断基準の強さ: 中」の表。
+  // 値は docs/adr/0052-power-level-scouter-mode.md の「判断基準の強さ: 中」の表。
   const PHYSIQUE_PROB = Object.freeze({
     baby: Object.freeze([93, 5, 1.5, 0.5]),
     child: Object.freeze([85, 10, 4, 1]),
@@ -186,7 +186,7 @@
   // --- 数値の日本語読み (#22) -------------------------------------------------
   // 読み上げ用に 123456 を「十二万三千四百五十六」へ直す。表示は算用数字のまま。
   // VOICEVOX が算用数字を自然に読むかは未確認のため、読みを固定できる漢数字に
-  // しておく (ADR-0041 の「未確認」)。
+  // しておく (ADR-0052 の「未確認」)。
   const KANJI_DIGITS = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
   const SMALL_UNITS = ["", "十", "百", "千"];
   // 4桁ごとの単位。値は Number.MAX_SAFE_INTEGER (約9000兆) までなので京までで足りる。

@@ -1,6 +1,6 @@
 """
 戦闘力測定モードの段階2: 画像対応 LLM による体格判定 (backend/physique.py, POST /physique) の unit test
-(docs/adr/0041-power-level-scouter-mode.md)。
+(docs/adr/0052-power-level-scouter-mode.md)。
 
 Ollama には一切接続しない。urllib.request.urlopen を monkeypatch した擬似レスポンスで
 classify() を検証し、エンドポイントは server.pipeline と physique.classify を差し替えて直接呼ぶ。

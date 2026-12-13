@@ -2,6 +2,10 @@
 ultralytics>=8.2.0      # YOLO (object detection). Pulls in torch automatically.
 torchvision>=0.15       # NMS (batched_nms)。ultralytics も依存するが直接使うので明示
 opencv-python>=4.9.0    # Camera capture (UVC) + drawing
+# opencv-python はビルド済み (wheel) だけを使う。最新版の Mac 用 wheel は macOS 15 以降向けしか無く、
+# macOS 14 以前ではソースからのビルド (数十分・Xcode が要る) に進んでしまうため。この指定で、
+# その Mac 向けの wheel がある版 (macOS 14 なら 5.0 系) が選ばれる (docs/adr/0046-mac-launcher.md)
+--only-binary opencv-python
 numpy>=1.24
 
 # Server
@@ -9,5 +13,13 @@ fastapi>=0.110.0
 uvicorn[standard]>=0.29.0
 websockets>=12.0
 
+# 音声コマンド (docs/adr/0045-voice-commands.md)。日本語モデル (約50MB) は初回起動時に取得する
+vosk>=0.3.44            # ローカルの音声認識。言葉を限定できる。0.3.45 は Mac 用 wheel が無いため 0.3.44 から許す
+sounddevice>=0.4.6      # マイクの取得 (PortAudio。Windows / macOS は wheel に同梱)
+
 # macOS only: カメラ名をOpenCVと同じ並び順で取得し、CAM_NAMEで正しく選択するため
 pyobjc-framework-AVFoundation>=10.0 ; sys_platform == "darwin"
+
+# Windows only: カメラ名を DirectShow (OpenCV CAP_DSHOW と同じ並び順) で取得し、
+# CAM_NAME と起動画面のカメラ名表示に使うため (docs/adr/0041-windows-camera-support.md)
+pygrabber>=0.2 ; sys_platform == "win32"

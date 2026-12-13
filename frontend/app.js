@@ -9,6 +9,13 @@
 //   c        : 調整モードの出入り(ズーム・切り抜き位置・保存はこの中だけ)
 //   d        : デバッグ映像のON/OFF (AR表示は OFF にして黒背景+枠だけにする)
 //   1〜6     : 枠の意匠(デザイン)を切替 ※デバッグ用。意匠決定後に削除する
+// 音声コマンド (マイクで聞き取る。理由: docs/adr/0045-voice-commands.md):
+//   「モード変更」         : 円盤を開く (声で開いたときは 6 秒で閉じる)
+//   「たんたいかんてい」「いち」 / 「こういきかんてい」「に」 : 円盤が開いているときだけ鑑定法を確定
+//   「鑑定」               : 単体鑑定で照準の対象を固定して鑑定 (固定中なら照準の対象へ移す)
+//   「とじる」             : 円盤 / 鑑定ウィンドウを閉じる
+//   「終了」               : アプリを終了する (いつでも)
+//   鑑定ウィンドウが開いている間は「とじる」「終了」だけを受け付ける
 // 調整モード中:
 //   ←↑↓→    : 切り抜き位置(表示位置)の移動
 //   + / = / -: デジタルズームの増減
@@ -82,7 +89,7 @@ applyUiScale(uiScale);
 // 単体鑑定: 常に1件だけ枠を出す。矢印で対象を選び替え、Enter で固定する。
 // 広域鑑定: 信頼度の高い順に最大10件を出す(既定。従来の挙動に近い)。
 // 戦闘力測定: 単体鑑定と同じ操作で、人と動物だけを対象にする。値の抽選・表示・
-//             音は後続の issue で足す (理由: docs/adr/0041-power-level-scouter-mode.md)。
+//             音は後続の issue で足す (理由: docs/adr/0052-power-level-scouter-mode.md)。
 const MODE_SINGLE = "single";
 const MODE_MULTI = "multi";
 const MULTI_MAX = 10;
@@ -130,6 +137,10 @@ syncScoutLook();
 // 開いている間はすべてのキーを盤の操作として吸収し、本来の機能は動かさない
 // (理由: docs/adr/0019-key-binding-policy-v2.md)
 const WHEEL_MS = 3000;   // 無操作での自動キャンセル。キー操作のたびに延長する
+// 声で開いたときの自動キャンセル。話し終えてから聞き取るまで 0.3〜1 秒ほど遅れるため、
+// キーの 3 秒では言い切る前に閉じることがある (理由: docs/adr/0045-voice-commands.md)
+const WHEEL_VOICE_MS = 6000;
+let wheelMs = WHEEL_MS;  // 今開いている円盤の自動キャンセルまでの時間
 const WHEEL_R = 34;      // 環の半径。#wheel の一辺に対する %
 let wheelOpen = false;
 let wheelCursor = 0;     // Enter で確定する項目 = 12時の指標に来ているもの
@@ -223,11 +234,52 @@ function requestExplain(label, name) {
 }
 
 // --- 鑑定文の読み上げ ---------------------------------------------------------
-// 説明ウィンドウに鑑定文が出たら、それを声(サーバ側 /speak → say)で読み上げる。
+// 説明ウィンドウに鑑定文が出たら、それを声で読み上げる (合成はサーバの /speak)。
 // 音声はあくまで補助機能なので、失敗しても説明文の表示には一切影響させない
 // (取得失敗のtoastも出さない。表示さえできれば鑑定としては成立するため)。
-let speakAudio = null;   // 再生中の Audio
 let speakSeq = 0;        // 遅れて届いた音声を捨てるための世代番号(窓を閉じた/対象が変わった後の再生を防ぐ)
+
+// 画面をこの PC で開いているときは、サーバに PC のスピーカーで鳴らさせる (/speak/play)。
+// ブラウザの自動再生の制限を受けないので、声だけで鑑定しても鳴る。別の機器から開いた
+// ときと、サーバで鳴らせない環境 (501) と分かった後は、ブラウザで鳴らす
+// (理由: docs/adr/0051-server-side-speech-playback.md)。
+let speakOnServer = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+
+// 読み上げは 1 つの <audio> を使い回す。ブラウザ (特に Safari) は、操作 (キー・クリック)
+// の最中に一度鳴らした要素にだけ、後から操作なしで鳴らすこと (声で「鑑定」と言った
+// ときなど) を許す。そこで最初の操作のときに無音を鳴らして、この要素を解禁しておく
+// (理由: docs/adr/0049-speech-autoplay-unlock.md)。
+const speakEl = new Audio();
+let speakUrl = null;          // 今 speakEl に載せている音声の URL (解放用)
+let speakUnlocked = false;    // 一度でも鳴らせた (以後は操作なしでも鳴る)
+let speakBlocked = false;     // 自動再生を拒否されて、鳴らせずに待っている読み上げがある
+const SILENT_WAV = "data:audio/wav;base64,UklGRsQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+function releaseSpeakUrl() {
+  if (speakUrl) {
+    URL.revokeObjectURL(speakUrl);
+    speakUrl = null;
+  }
+}
+// 最後まで鳴り終えた分はその場で解放する。途中で止めた分は stopSpeak が始末する。
+speakEl.addEventListener("ended", releaseSpeakUrl);
+
+function markSpeakUnlocked() {
+  speakUnlocked = true;
+  speakBlocked = false;
+  window.removeEventListener("keydown", unlockSpeak, true);
+  window.removeEventListener("pointerdown", unlockSpeak, true);
+}
+
+// 最初のキー・クリックで speakEl を解禁する。止められて待っている読み上げがあれば、
+// 無音の代わりにそれを鳴らす (止められた報せを見てクリックすれば、その場で聞ける)。
+function unlockSpeak() {
+  if (speakUnlocked) return;
+  if (!speakBlocked) speakEl.src = SILENT_WAV;
+  speakEl.play().then(markSpeakUnlocked, () => {});
+}
+window.addEventListener("keydown", unlockSpeak, true);
+window.addEventListener("pointerdown", unlockSpeak, true);
 
 // 音声を取りに行っている間だけ「読み上げ準備中…」を出す。声が鳴るまで数秒かかる
 // ことがあり(docs/adr/0027-speech-prefetch-during-generation.md)、無表示だと
@@ -236,20 +288,50 @@ function setSpeakWait(on) {
   eWait.style.display = on ? "block" : "none";
 }
 
-function stopSpeak() {
+// 画面側の読み上げの状態だけを片付ける。
+function resetSpeak() {
   speakSeq++;
+  speakBlocked = false;
   setSpeakWait(false);
-  if (speakAudio) {
-    speakAudio.pause();
-    URL.revokeObjectURL(speakAudio.src);
-    speakAudio = null;
-  }
+  speakEl.pause();
+  releaseSpeakUrl();
+}
+
+function stopSpeak() {
+  resetSpeak();
+  if (speakOnServer) fetch("/speak/stop", { method: "POST" }).catch(() => {});
 }
 
 function speak(label, text) {
-  stopSpeak();
+  // サーバで鳴っている前の読み上げは、/speak/play が止めて差し替える。ここで
+  // /speak/stop を送ると、後から届いて新しい読み上げまで止めてしまうことがある。
+  resetSpeak();
   const seq = speakSeq;
   setSpeakWait(true);
+  if (!speakOnServer) {
+    speakInBrowser(label, text, seq);
+    return;
+  }
+  fetch("/speak/play", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label, text }),
+  })
+    .then((r) => {
+      if (r.status === 501) {   // この環境ではサーバで鳴らせない。以後はブラウザで鳴らす
+        speakOnServer = false;
+        if (seq === speakSeq) speakInBrowser(label, text, seq);
+        return;
+      }
+      if (seq === speakSeq) setSpeakWait(false);
+    })
+    .catch(() => {
+      if (seq === speakSeq) setSpeakWait(false);
+    });
+}
+
+// ブラウザで鳴らす (別の機器から開いたとき)。音声を取ってきて speakEl で鳴らす。
+function speakInBrowser(label, text, seq) {
   fetch("/speak", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -259,11 +341,15 @@ function speak(label, text) {
     .then((blob) => {
       if (seq !== speakSeq) return;   // 待つ間に窓が閉じた/対象が変わった
       setSpeakWait(false);
-      const a = new Audio(URL.createObjectURL(blob));
-      // 最後まで鳴り終えた分はその場で解放する。途中で止めた分は stopSpeak が始末する。
-      a.addEventListener("ended", () => URL.revokeObjectURL(a.src));
-      speakAudio = a;
-      a.play().catch(() => {});   // 自動再生が拒否されても黙って諦める
+      releaseSpeakUrl();
+      speakUrl = URL.createObjectURL(blob);
+      speakEl.src = speakUrl;
+      speakEl.play().then(markSpeakUnlocked, (err) => {
+        // 自動再生の拒否だけは黙らずに報せる。聞こえない理由が利用者に分からないため
+        if (seq !== speakSeq || err.name !== "NotAllowedError") return;
+        speakBlocked = true;
+        toast("読み上げがブラウザに止められました ── 画面を1回クリックすると鳴ります", 5000);
+      });
     })
     .catch(() => {
       if (seq === speakSeq) setSpeakWait(false);   // 読み上げの失敗は鑑定の表示に影響させない
@@ -313,6 +399,8 @@ let currentTarget = null;  // 単体鑑定と戦闘力測定で今表示して�
 let toastText = "";
 let toastUntil = 0;
 let lastPayload = null;  // 直近のWSペイロード(WS受信を待たずに描き直すため)
+let voicePrefix = "";    // 音声コマンドを処理している間だけ、報せの頭に付ける文字
+let ended = false;       // 音声の「終了」でアプリを止めた後か
 
 // 新フレームが来ないと /ws は送信しないため、直近のペイロードで描き直す (理由: docs/adr/0010-client-side-display-policy.md)
 function repaint() {
@@ -322,7 +410,8 @@ function repaint() {
 // メッセージの設定だけを行う。render() の中から呼んでも再帰しないよう、
 // 描き直しを伴う toast() と分けてある。
 function setToast(text, ms = 2000) {
-  toastText = text;
+  // 音声の操作中は、何と聞き取ったかを報せの頭に付ける (「≫ 鑑定 ── 鑑定を固定 ── 椅子」)
+  toastText = voicePrefix + text;
   toastUntil = Date.now() + ms;
   // 期限切れでメッセージを消すための描き直し(新フレームが来ない場合の保険)
   setTimeout(() => { if (Date.now() >= toastUntil) repaint(); }, ms + 50);
@@ -500,11 +589,12 @@ function bumpWheelTimer() {
     wheelOpen = false;
     renderWheel();
     repaint();
-  }, WHEEL_MS);
+  }, wheelMs);
 }
 
-function openWheel() {
+function openWheel(ms = WHEEL_MS) {
   wheelOpen = true;
+  wheelMs = ms;
   // 今いるモードが指標に来た状態で開く。Enter を空打ちしても何も変わらない。
   wheelCursor = Math.max(0, MODES.findIndex((m) => m.id === activeMode()));
   // 閉じている間は transition が働かないので、ここで直に合わせれば回らずに出る。
@@ -585,7 +675,7 @@ function retryVideo() {
     videoRetryTimer = null;
     // 'd' で非表示にされている間は試さない。死んだままの印(videoBroken)は残し、
     // 再表示したときに拾い直す。
-    if (!showVideo) return;
+    if (!showVideo || ended) return;
     videoBroken = false;
     video.src = `${VIDEO_SRC}&r=${Date.now()}`;
   }, VIDEO_RETRY_MS);
@@ -604,7 +694,7 @@ function toggleVideo() {
 }
 
 // 単体鑑定と戦闘力測定は、照準・矢印・固定の操作を共有する。広域鑑定と調整では
-// 対象を選ばない (理由: docs/adr/0041-power-level-scouter-mode.md)。
+// 対象を選ばない (理由: docs/adr/0052-power-level-scouter-mode.md)。
 function canSelectTarget() {
   return mode === MODE_SINGLE || mode === MODE_SCOUT;
 }
@@ -623,7 +713,7 @@ function navigate(key) {
   }
   if (!lastPayload) return;
   // 戦闘力測定では人と動物だけを候補にする。ここで絞らないと、枠に出ていない
-  // 対象外の物体へ矢印が飛んでしまう (理由: docs/adr/0041-power-level-scouter-mode.md)。
+  // 対象外の物体へ矢印が飛んでしまう (理由: docs/adr/0052-power-level-scouter-mode.md)。
   const dets = measurableDetections(lastPayload.detections);
   const next = navTarget(dets, viewRect(), NAV_DIR[key]);
   if (!next) {
@@ -651,7 +741,11 @@ function toggleLock() {
     return;
   }
   // 選択中ならその対象を、選択していなければ照準が指している対象を固定する。
-  const target = sel || currentTarget;
+  lockOn(sel || currentTarget);
+}
+
+// 対象を固定して説明ウィンドウを開く。Enter と音声の「鑑定」で共有する。
+function lockOn(target) {
   if (!target) {
     toast("固定する対象がありません");
     return;
@@ -674,7 +768,7 @@ function toggleLock() {
   // 固定した瞬間に説明ウィンドウを出す。解除のときは出さない
   // (理由: docs/adr/0024-llm-object-explanation.md)。戦闘力測定は値と対象を
   // 保持するだけのモードなので、LLM の鑑定文は開かない
-  // (理由: docs/adr/0041-power-level-scouter-mode.md)。
+  // (理由: docs/adr/0052-power-level-scouter-mode.md)。
   if (mode !== MODE_SCOUT) openExplain(target);
 }
 
@@ -696,6 +790,8 @@ document.addEventListener("keydown", (e) => {
   // 修飾キー付きはブラウザ標準ショートカットなので触らない
   // (Shift は '+' の入力に要るので除外しない。理由: docs/adr/0019-key-binding-policy-v2.md)
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  // 「終了」の後はサーバが止まっているので、何も受け付けない。
+  if (ended) return;
 
   // 円盤が開いている間は、すべてのキーを盤の操作として扱う。
   if (wheelOpen) {
@@ -830,7 +926,7 @@ function viewRect() {
 }
 
 // 戦闘力測定では人と動物だけを枠・照準・矢印の候補にする。対象外の物体は
-// 枠を出さず、照準も矢印も拾わない (理由: docs/adr/0041-power-level-scouter-mode.md)。
+// 枠を出さず、照準も矢印も拾わない (理由: docs/adr/0052-power-level-scouter-mode.md)。
 // 引数の配列は書き換えず、絞り込んだ新しい配列を返す(絞り込みが無いときはそのまま)。
 function measurableDetections(dets) {
   if (mode !== MODE_SCOUT) return dets;
@@ -934,7 +1030,7 @@ function trackSel(dets) {
 // 実際に描く検出のリストを決める。_state は枠の見た目("picked"/"locked"/"lost")用。
 function visibleBoxes(dets, r) {
   // 戦闘力測定は人と動物だけを候補にする。枠・照準・追従(trackSel/gazeTarget)の
-  // すべてを絞った配列に対して行う (理由: docs/adr/0041-power-level-scouter-mode.md)。
+  // すべてを絞った配列に対して行う (理由: docs/adr/0052-power-level-scouter-mode.md)。
   const targets = measurableDetections(dets);
 
   if (mode === MODE_MULTI) {
@@ -979,7 +1075,7 @@ function visibleBoxes(dets, r) {
 
 // --- 戦闘力の抽選と表示 (#18 / #19) -----------------------------------------
 // 狙っている対象に値が付いたら1回だけ引き、同じ対象を追従している間は同じ値を保つ
-// (理由: docs/adr/0041-power-level-scouter-mode.md)。値を引くのは #18、カウント
+// (理由: docs/adr/0052-power-level-scouter-mode.md)。値を引くのは #18、カウント
 // アップ・電子音・位置決めは #19 の担当。
 let scoutReading = null;   // { label, box, power, tier, unmeasurable, physique, lost, settled }
 // 明示的な解除 (Esc / 固定解除) の後、照準が同じ対象を捉え続けている間は
@@ -1033,7 +1129,7 @@ function drawScoutReading(target) {
 
 // 今の読取値と対象が同じものか。枠の重なりが同じ対象とみなせる範囲で、かつ
 // ラベルが同じか、両方とも人なら同じ対象として扱う。YOLOE-pf が同じ人物に
-// person と man を重ねて出す場合に、値がちらつくのを防ぐ (ADR-0041 の「未確認」)。
+// person と man を重ねて出す場合に、値がちらつくのを防ぐ (ADR-0052 の「未確認」)。
 function isSameScoutTarget(reading, target) {
   if (iou(reading.box, target) < SEL_IOU_SAME) return false;
   if (reading.label === target.label) return true;
@@ -1195,7 +1291,7 @@ function playScoutFaultNoise() {
 // 反応の台詞を読み上げる。数値は毎回変わるため /speak へ store:false を付け、
 // メモリ・ディスクのキャッシュに載せない。反応は階層ごとに固定の文なので
 // store:true でキャッシュしてよい
-// (理由: docs/adr/0039-speak-persistent-cache.md / docs/adr/0041-power-level-scouter-mode.md)。
+// (理由: docs/adr/0039-speak-persistent-cache.md / docs/adr/0052-power-level-scouter-mode.md)。
 // 説明ウィンドウ用の speak()/speakSeq/speakAudio とは状態を分ける。両モードは
 // 排他なので、音が重なることはない。
 let scoutSpeechSeq = 0;
@@ -1662,7 +1758,7 @@ function render(payload) {
   const boxes = visibleBoxes(payload.detections, r);
   // 戦闘力測定のときだけ、狙っている対象の値を1回引く。追従中は updateScoutReading が
   // 前回の値を持ち越す。他のモードでは値を持たない
-  // (理由: docs/adr/0041-power-level-scouter-mode.md)。調整中も mode は scout の
+  // (理由: docs/adr/0052-power-level-scouter-mode.md)。調整中も mode は scout の
   // ままなので、ここで止めて測定の表示と音を再開させない (#19)。
   updateScoutReading(mode === MODE_SCOUT && !calibMode ? boxes[0] || null : null);
   // 照準は単体鑑定と戦闘力測定でだけ意味を持つ(広域鑑定は中心で絞り込まない)。
@@ -1731,11 +1827,215 @@ function render(payload) {
     `${calibText}${themePart}${hint}`;
 }
 
+// --- 音声コマンド -------------------------------------------------------------
+// サーバ (backend/voice.py) がマイクで聞き取った言葉を /voice で受け取り、キーと同じ
+// 操作をする。何を受け付けるかは今の状態 (円盤・鑑定ウィンドウ・鑑定法) で決まるので、
+// その判断はこのページで行う (理由: docs/adr/0045-voice-commands.md)。
+const pWave = document.getElementById("p-wave");
+const pVnote = document.getElementById("p-vnote");
+const endedScreen = document.getElementById("ended");
+const waveCtx = pWave.getContext("2d");
+// 「聞き取り中」以外のときに、波形の右へ出す短い文字。
+const VOICE_NOTE = {
+  off: "無効", loading: "準備中", nomic: "マイク無し", nomodel: "モデル未取得",
+  denied: "マイク許可なし", elsewhere: "別のタブで使用中", disconnected: "未接続",
+};
+const WAVE_W = 132, WAVE_H = 24;   // #p-wave の CSS の大きさ
+const WAVE_SPIKES = 9;             // 中央で振れる頂点の数
+const WAVE_FLASH_MS = 450;         // 聞き取って受け付けたときに光る長さ
+let voiceWs = null;
+let voiceState = "disconnected";
+let voiceLevel = 0;      // サーバから届いた最新の音量 (0〜1)
+let waveLevel = 0;       // 描画用に平滑化した音量
+let waveFlashAt = -1e9;
+
+// 声で操作する。受け付けたら true (波形を光らせる)。何もしない場面では黙って捨てる。
+function onVoiceCommand(cmd, word) {
+  if (ended) return false;
+  voicePrefix = `≫ ${word} ── `;
+  try {
+    return runVoiceCommand(cmd);
+  } finally {
+    voicePrefix = "";
+  }
+}
+
+function runVoiceCommand(cmd) {
+  // 「終了」だけはどの場面でも効く。
+  if (cmd === "quit") {
+    endApp();
+    return true;
+  }
+  // 鑑定ウィンドウが開いている間は「とじる」「解除」だけ。キーで Enter/Esc しか効かない
+  // のとそろえる。読み上げの声をマイクが拾っても (鑑定文には「鑑定」がよく出る)、
+  // ここで止まるので誤動作しない。「解除」はウィンドウごと固定を外す
+  // (理由: docs/adr/0050-voice-release-command.md)。
+  if (explainOpen) {
+    if (cmd === "release") return voiceRelease();
+    if (cmd !== "close") return false;
+    closeExplain();
+    toast("鑑定ウィンドウを閉じました");
+    return true;
+  }
+  // 円盤が開いている間は鑑定法を決めるか閉じるだけ。「いち」「に」はここでしか効かない
+  // ので、普段の会話で勝手にモードが変わることはない。
+  if (wheelOpen) {
+    if (cmd === "single" || cmd === "multi") {
+      closeWheel();
+      selectMode(cmd === "single" ? MODE_SINGLE : MODE_MULTI);
+      return true;
+    }
+    if (cmd === "close") {
+      closeWheel();
+      toast("モードの選択を閉じました");
+      return true;
+    }
+    return false;
+  }
+  if (cmd === "mode") {
+    openWheel(WHEEL_VOICE_MS);
+    toast("モードを選んでください");
+    return true;
+  }
+  if (cmd === "appraise") return voiceAppraise();
+  if (cmd === "release") return voiceRelease();
+  return false;
+}
+
+// 「解除」。Esc と同じく、固定 (矢印で選んだだけなら選択) を外して照準に戻る。
+// 固定が外れると鑑定ウィンドウも閉じる (clearSel)。
+function voiceRelease() {
+  if (calibMode) return false;
+  if (!sel) {
+    toast("固定していません");
+    return true;
+  }
+  onEscape();
+  return true;
+}
+
+// 「鑑定」。Enter と違い、固定中に言っても解除にはせず、照準が今狙っている対象へ
+// 固定を移して鑑定し直す。声だけで「鑑定 → とじる → 次を見る → 鑑定」と続けるため。
+function voiceAppraise() {
+  if (calibMode) return false;
+  if (mode !== MODE_SINGLE) {
+    toast("鑑定は単体鑑定のみ (「モード変更」→「いち」)");
+    return true;
+  }
+  if (sel && selLocked) {
+    const target = lastPayload ? gazeTarget(lastPayload.detections, viewRect()) : null;
+    if (!target) {
+      toast("照準の先に対象がありません");
+      return true;
+    }
+    clearSel();
+    lockOn(target);
+    return true;
+  }
+  lockOn(sel || currentTarget);
+  return true;
+}
+
+// 「終了」。サーバを止め、画面は終了の表示で塞ぐ。タブはページの側から閉じられない。
+function endApp() {
+  ended = true;
+  closeWheel();
+  if (explainOpen) closeExplain();
+  stopSpeak();
+  endedScreen.classList.add("on");
+  video.removeAttribute("src");   // 映像の配信を切る (止まる前にこちらから閉じる)
+  if (voiceWs) voiceWs.close();
+  fetch("/shutdown", { method: "POST" }).catch(() => {});
+}
+
+function connectVoice() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/voice`);
+  voiceWs = ws;
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    voiceState = m.state;
+    voiceLevel = m.level || 0;
+    if (m.cmd && onVoiceCommand(m.cmd, m.word)) waveFlashAt = performance.now();
+  };
+  ws.onclose = () => {
+    voiceState = "disconnected";
+    voiceLevel = 0;
+    if (!ended) setTimeout(connectVoice, 1000);
+  };
+}
+
+// 波形。両端は平らなまま、中央の頂点だけが音の大きさで上下に交互に振れる。
+// 角は丸めない (デジタルっぽいギザギザ)。見本ページで合意した形。
+const waveDpr = Math.max(1, window.devicePixelRatio || 1);
+pWave.width = Math.round(WAVE_W * waveDpr);
+pWave.height = Math.round(WAVE_H * waveDpr);
+waveCtx.setTransform(waveDpr, 0, 0, waveDpr, 0, 0);
+let vnoteText = null;
+
+function drawWave() {
+  const listening = voiceState === "listening" && !ended;
+  // 立ち上がりは速く、減衰はゆっくり。届く音量そのままだと細かく震えすぎる。
+  const target = listening ? voiceLevel : 0;
+  waveLevel += (target - waveLevel) * (target > waveLevel ? 0.6 : 0.18);
+
+  const note = !listening ? (VOICE_NOTE[voiceState] || "")
+    : explainOpen ? "とじる / 解除 / 終了" : "";
+  if (note !== vnoteText) { pVnote.textContent = note; vnoteText = note; }
+
+  const w = WAVE_W, h = WAVE_H, mid = h / 2;
+  const ctx = waveCtx;
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = getComputedStyle(pWave).color;   // 盤と同じ意匠の色 (--c)
+  ctx.lineJoin = "miter";
+  ctx.miterLimit = 10;
+  ctx.lineWidth = 1.4;
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
+  ctx.setLineDash([]);
+  if (!listening) {
+    // 聞いていない: 平らな破線
+    ctx.globalAlpha = 0.55;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(w, mid); ctx.stroke();
+    return;
+  }
+  // 鑑定ウィンドウ中は受け付けが「とじる」「終了」だけなので薄くする
+  if (explainOpen) ctx.globalAlpha = 0.35;
+  const since = performance.now() - waveFlashAt;
+  if (since < WAVE_FLASH_MS) {
+    const f = 1 - since / WAVE_FLASH_MS;
+    ctx.shadowColor = ctx.strokeStyle;
+    ctx.shadowBlur = 10 * f;
+    ctx.lineWidth = 1.4 + 1.2 * f;
+    ctx.globalAlpha = Math.max(ctx.globalAlpha, 0.7 + 0.3 * f);
+  }
+  const x0 = w * 0.30, x1 = w * 0.70, amp = mid - 1.5;
+  ctx.beginPath();
+  ctx.moveTo(0, mid);
+  ctx.lineTo(x0, mid);
+  for (let i = 0; i < WAVE_SPIKES; i++) {
+    const p = (i + 0.5) / WAVE_SPIKES;
+    const env = Math.pow(Math.sin(Math.PI * p), 0.8);   // 中央ほど大きく振れる
+    const a = (waveLevel * env * (0.45 + 0.55 * Math.random()) + 0.04 * Math.random()) * amp;
+    ctx.lineTo(x0 + (x1 - x0) * p, mid + (i % 2 ? a : -a));
+  }
+  ctx.lineTo(x1, mid);
+  ctx.lineTo(w, mid);
+  ctx.stroke();
+}
+// サーバから音量が届く頻度 (backend/voice.py の LEVEL_HZ) と同じ 30 回/秒で描く
+setInterval(drawWave, 33);
+connectVoice();
+
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
   ws.onmessage = (ev) => render(JSON.parse(ev.data));
-  ws.onclose = () => { hud.textContent = "disconnected — retrying…";
-    setTimeout(connect, 1000); };
+  ws.onclose = () => {
+    if (ended) return;   // 止めたのはこちら。つなぎ直さない
+    hud.textContent = "disconnected — retrying…";
+    setTimeout(connect, 1000);
+  };
 }
 connect();

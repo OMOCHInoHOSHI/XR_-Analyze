@@ -151,7 +151,7 @@ def test_prefetch_finalize_stores_result_to_disk(clean_speak_state, monkeypatch)
     assert speak_cache.load(label, text) is not None
 
 
-# --- store=False (測定値の読み上げ。#22 / ADR-0039 / ADR-0041) ---
+# --- store=False (測定値の読み上げ。#22 / ADR-0039 / ADR-0052) ---
 # 測定値は毎回変わるため、メモリLRU・ディスクキャッシュ・先読みジョブのどれにも
 # 触らず、毎回その場で合成する。説明ウィンドウ用の store=True は従来どおり。
 
