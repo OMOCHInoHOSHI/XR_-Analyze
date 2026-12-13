@@ -56,6 +56,17 @@
 | [0038](0038-explain-persistent-cache.md) | 鑑定文キャッシュをディスクに永続化し、事前生成する | `explain.py` / `server.py` / `precompute_explain.py` |
 | [0039](0039-speak-persistent-cache.md) | 読み上げ音声をディスクへ永続化する | `speak_cache.py` / `server.py` / `precompute_speak.py` / `config.py` |
 | [0040](0040-default-model-yoloe.md) | 既定の検出モデルを YOLOE-pf (yoloe-11l-seg-pf.pt) にする | `config.py` |
+| [0041](0041-windows-camera-support.md) | Windows ではカメラ名を DirectShow で列挙し、MJPG で開く | `devices.py` / `camera.py` / `config.py` |
+| [0042](0042-windows-exe-packaging.md) | Windows 向けに PyInstaller のフォルダ形式で exe を作り、CUDA 版 torch を同梱する | `paths.py` / `packaging/` / `build_exe.ps1` |
+| [0043](0043-startup-selection-screen.md) | 起動画面でカメラと検出モデルを選んでから検出を始める | `server.py` / `startup.py` / `models.py` / `frontend/setup.html` |
+| [0044](0044-zip-bootstrap-launcher.md) | Download ZIP からは exe でなく起動用 .bat で動かし、依存は初回に取得する | `XRAnalyze.bat` / `packaging/bootstrap.ps1` |
+| [0045](0045-voice-commands.md) | 音声コマンドは Vosk で言葉を絞って PC の中で聞き取り、判断はブラウザで行う | `voice.py` / `server.py` / `config.py` / `frontend/app.js` |
+| [0046](0046-mac-launcher.md) | macOS は XRAnalyze.command のダブルクリックで起動し、依存は初回に取得する | `XRAnalyze.command` / `packaging/bootstrap.sh` |
+| [0047](0047-avfoundation-index-order.md) | macOS のカメラ名は OpenCV と同じく uniqueID 順に並べる | `devices.py` |
+| [0048](0048-mic-permission.md) | macOS ではマイクの許可を開く前に確かめ、拒否されていれば画面とログで知らせる | `voice.py` / `packaging/bootstrap.sh` / `frontend/app.js` |
+| [0049](0049-speech-autoplay-unlock.md) | 読み上げは 1 つの audio 要素を最初の操作で解禁して使い回し、止められたら報せる | `frontend/app.js` |
+| [0050](0050-voice-release-command.md) | 声で固定を外す「解除」を足し、キーの Esc と同じ動きにする | `voice.py` / `frontend/app.js` |
+| [0051](0051-server-side-speech-playback.md) | 画面をこの PC で開いているときは、読み上げをサーバが PC のスピーカーで鳴らす | `playback.py` / `server.py` / `frontend/app.js` |
 
 > **0022 は欠番です。** 矢印の選び替えを「軸に沿った輪」にして端で一周させる決定を
 > 一度入れましたが、要求の読み違いだったため実装ごと取り消しました。経緯は

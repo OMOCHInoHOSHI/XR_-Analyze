@@ -2,7 +2,12 @@
 配信サーバ (FastAPI)。
 
 エンドポイント:
-  GET  /            -> フロント(frontend/index.html)があれば配信
+  GET  /            -> フロント(frontend/index.html)。検出を始める前は起動画面(setup.html)
+  GET  /setup       -> 起動画面 (カメラと検出モデルを選んで検出を始める)
+  GET  /setup/options      -> 接続中のカメラ・使える検出モデルの一覧と初期選択
+  GET  /setup/thumb/{index} -> 一覧を作ったときに撮ったカメラの1枚 (JPEG)
+  POST /setup/start        -> 選んだカメラ・モデルで検出を始める
+  GET  /setup/status       -> 起動の進み具合 (selecting / starting / running / error)
   GET  /static/*    -> フロントの静的資源 (style.css / app.js)
   GET  /healthz     -> 稼働確認 + 実測fps
   WS   /ws          -> 検出結果JSONをSTREAM_FPSで配信 (Web/Unity/Android共通の契約)
@@ -11,15 +16,20 @@
   POST /calib       -> 稼働中のズーム/切り抜き位置の調整 (グラスの視界合わせ)
   POST /calib/save  -> 現在の調整値をファイルへ保存 (次回起動時に自動で復元)
   POST /explain     -> 物体ラベルから日本語の説明文を生成 (Ollama のローカルLLM)
-  POST /speak       -> 鑑定文の読み上げ音声(WAV)を返す (macOS の say)
+  POST /speak       -> 鑑定文の読み上げ音声(WAV)を返す (VOICEVOX / macOS の say)
+  WS   /voice       -> 音声コマンド: マイクの音量と聞き取った言葉を配信 (最後に開いた画面だけ)
+  POST /shutdown    -> アプリを終了する (音声の「終了」。この PC からの要求だけ受け付ける)
 
 起動:
   cd "XR_ Analyze"
-  python3 -m backend.server
+  python3 -m backend.server               # 起動画面で選んでから検出を始める
+  python3 -m backend.server --no-select   # 従来どおり環境変数の設定ですぐ始める
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
+import os
 import queue
 import threading
 import time
@@ -28,21 +38,22 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import cv2
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import calib_store, config, speak_cache, tts
+from . import calib_store, config, devices, models, playback, speak_cache, startup, tts, voice
 # モジュール名を明示的に別名にするのは、下の /explain ハンドラ関数名が
 # `explain` で、モジュール名とかぶるため(ハンドラ定義でグローバルの
 # `explain` がハンドラ関数自身に上書きされてしまう)。
 from . import explain as explain_mod
 from .detector import Detector
+from .paths import DATA_DIR, FROZEN, RESOURCE_DIR
 from .pipeline import Pipeline
 
 pipeline: Pipeline | None = None
-FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+FRONTEND_DIR = RESOURCE_DIR / "frontend"
 
 # 終了の合図。Ctrl+C (SIGINT/SIGTERM) を受けた"瞬間"に立てる。/ws (async) と
 # /video (同期ジェネレータ) の両方から読むため threading.Event を使う。
@@ -53,19 +64,43 @@ FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 # main() でシグナルハンドラに割り込み、キャンセルされる前にループへ知らせる。
 _shutting_down = threading.Event()
 
+# 音声コマンドの聞き手 (理由: docs/adr/0045-voice-commands.md)。lifespan で作る。
+# 起動画面でカメラを選んでいる間にモデルの読み込みを済ませるため、検出の開始を待たない。
+_voice: voice.VoiceListener = voice.disabled()
+
+# 実行中の uvicorn.Server。POST /shutdown から止めるために main() が入れる。
+_uvicorn_server = None
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global pipeline
+    global pipeline, _voice
+    if config.VOICE:
+        _voice = voice.VoiceListener(
+            Path(config.VOSK_MODEL), config.VOSK_MODEL_URL, config.MIC_NAME
+        )
+        _voice.start()
+    else:
+        print("[voice] 音声コマンドは無効です (VOICE=0)")
     # 事前生成済みの鑑定文キャッシュを読み込む(理由: docs/adr/0038-explain-persistent-cache.md)。
     # ファイルが無い/壊れていても explain.load_cache 側で空dictに落として起動を止めない。
     _explain_cache.update(explain_mod.load_cache(config.EXPLAIN_CACHE_PATH))
     print(f"[explain] 永続キャッシュから {len(_explain_cache)} 件を読み込みました")
-    pipeline = Pipeline()
-    pipeline.start()
+    if config.SETUP:
+        # カメラとモデルは起動画面で選ぶ。検出は POST /setup/start から始まる
+        # (理由: docs/adr/0043-startup-selection-screen.md)
+        print(f"[setup] ブラウザで http://{_browser_host()}:{config.PORT}/ を開き、"
+              "カメラと検出モデルを選んでください")
+    else:
+        pipeline = Pipeline()
+        pipeline.start()
+        _startup.mark_running({"cam_index": pipeline.cam_index, "model": pipeline.model})
     try:
         yield
     finally:
+        _startup.cancel()
+        _voice.stop()
+        _player.stop()
         if pipeline is not None:
             pipeline.stop()
 
@@ -73,36 +108,167 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="XR Analyze backend", lifespan=lifespan)
 
 
+def _set_pipeline(p: Pipeline) -> None:
+    global pipeline
+    pipeline = p
+
+
+# 起動画面の状態。検出パイプラインはここから組み立てて pipeline に入れる。
+_startup = startup.Startup(
+    pipeline_factory=lambda cam_index, cam_name, model: Pipeline(cam_index, cam_name, model),
+    on_running=_set_pipeline,
+)
+
+
 @app.get("/healthz")
 async def healthz():
     if pipeline is None:
-        return JSONResponse({"status": "starting"}, status_code=503)
+        return JSONResponse(
+            {"status": "starting", "setup": _startup.state}, status_code=503
+        )
     payload = pipeline.detections_payload()
     return {
         "status": "ok",
         "camera_status": payload["camera_status"],
         "fps": payload["fps"],
         "frame_id": payload["frame_id"],
-        "model": config.MODEL,
+        "model": pipeline.model,
         "device": config.DEVICE or "auto",
         "source_size": payload["source_size"],
         "error": payload["error"],
     }
 
 
+# `/` は同じ URL のまま「開始前は起動画面、開始後は本画面」と中身が変わる。
+# キャッシュの指定が無いと、ブラウザは Last-Modified から鮮度を推定し (経過時間の
+# 1割、ファイルが3日前なら約7時間)、その間サーバに問い合わせずに古い起動画面を出す。
+# 起動画面は「もう稼働中」と見て `/` へ移り、またキャッシュの起動画面が出る、という
+# 再読み込みの無限ループになった。ページは常にサーバから取らせる
+# (理由: docs/adr/0043-startup-selection-screen.md の追記)。
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
 @app.get("/")
 async def index():
-    html = FRONTEND_DIR / "index.html"
+    # 検出を始める前は起動画面を出す。始まった後は従来どおりの画面
+    html = FRONTEND_DIR / ("index.html" if pipeline is not None else "setup.html")
     if html.exists():
-        return FileResponse(str(html))
+        return FileResponse(str(html), headers=_NO_STORE)
     return JSONResponse(
         {"message": "backend running", "ws": "/ws", "video": "/video", "health": "/healthz"}
     )
 
 
+@app.get("/setup")
+async def setup_page():
+    return FileResponse(str(FRONTEND_DIR / "setup.html"), headers=_NO_STORE)
+
+
+# --- 起動画面 (理由: docs/adr/0043-startup-selection-screen.md) ---
+# 一覧づくりはカメラを1台ずつ開くので数秒かかる。結果は取っておき、
+# 「再読み込み」(refresh=1) のときだけ調べ直す。
+_probe_lock = threading.Lock()
+_probed: list[devices.CameraInfo] | None = None
+
+
+def _probe(refresh: bool) -> list[devices.CameraInfo]:
+    global _probed
+    with _probe_lock:
+        if _probed is None or refresh:
+            print("[setup] 接続中のカメラを調べています...")
+            _probed = devices.probe_cameras(
+                config.CAM_PROBE_MAX, config.CAM_WIDTH, config.CAM_HEIGHT, config.CAM_FOURCC
+            )
+            for c in _probed:
+                size = f"{c.width}x{c.height}" if c.readable else "読み取り失敗"
+                print(f"[setup]   index {c.index}: {c.name or '(名前不明)'} [{size}]")
+            if not _probed:
+                print("[setup]   カメラが見つかりませんでした")
+        return _probed
+
+
+def _default_camera(cams: list[devices.CameraInfo]) -> int | None:
+    """初期選択: CAM_INDEX 明示 > CAM_NAME の名前一致 > 最初に映ったカメラ。"""
+    if not cams:
+        return None
+    indexes = [c.index for c in cams]
+    if config.CAM_INDEX_ENV is not None and config.CAM_INDEX_ENV in indexes:
+        return config.CAM_INDEX_ENV
+    if config.CAM_NAME:
+        for c in cams:
+            if config.CAM_NAME.lower() in c.name.lower():
+                return c.index
+    readable = [c.index for c in cams if c.readable]
+    return readable[0] if readable else indexes[0]
+
+
+@app.get("/setup/options")
+def setup_options(refresh: bool = False):
+    if pipeline is not None or _startup.state == startup.STARTING:
+        # 稼働中・立ち上げ中にカメラを開き直すと、使用中のカメラを奪い合う
+        return JSONResponse(_startup.status(), status_code=409)
+    cams = _probe(refresh)
+    return {
+        "cameras": [c.to_dict() for c in cams],
+        "models": [m.to_dict() for m in models.list_models(config.MODEL)],
+        "default": {"cam_index": _default_camera(cams), "model": config.MODEL},
+        "device": config.DEVICE or "auto",
+        "model_dir": str(DATA_DIR),
+        **_startup.status(),
+    }
+
+
+@app.get("/setup/thumb/{index}")
+def setup_thumb(index: int):
+    for c in _probed or []:
+        if c.index == index and c.thumbnail is not None:
+            return Response(content=c.thumbnail, media_type="image/jpeg",
+                            headers={"Cache-Control": "no-store"})
+    raise HTTPException(status_code=404, detail="no thumbnail")
+
+
+class SetupRequest(BaseModel):
+    cam_index: int
+    model: str
+
+
+@app.post("/setup/start")
+def setup_start(req: SetupRequest):
+    model = req.model.strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="モデルを選んでください")
+    names = {c.index: c.name for c in _probed or []}
+    # 一覧づくりとカメラの取り合いにならないよう、調べている最中なら待ってから始める
+    with _probe_lock:
+        started = _startup.start(req.cam_index, names.get(req.cam_index, ""), model)
+    if not started:
+        return JSONResponse(_startup.status(), status_code=409)
+    return _startup.status()
+
+
+@app.get("/setup/status")
+async def setup_status():
+    return _startup.status()
+
+
+class _RevalidatedStaticFiles(StaticFiles):
+    """
+    使うたびにサーバへ確かめさせる (Cache-Control: no-cache) 静的配信。
+
+    指定が無いと、ZIP を展開し直して JS を更新しても、ブラウザが推定した鮮度の間は
+    古い JS が使われる。no-cache なら ETag で確かめるだけなので、変わっていなければ
+    304 で済み、転送は増えない。
+    """
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 # フロントの静的資源 (style.css / app.js) の配信。index.html だけは上の / から
 # FileResponse で配るので、ここへ含める必要はない。
-app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+app.mount("/static", _RevalidatedStaticFiles(directory=FRONTEND_DIR), name="static")
 
 
 class CalibRequest(BaseModel):
@@ -407,10 +573,52 @@ class SpeakRequest(BaseModel):
     text: str
 
 
+# 読み上げをこの PC のスピーカーで鳴らす係 (理由: docs/adr/0051-server-side-speech-playback.md)。
+_player = playback.Player()
+
+
 @app.post("/speak")
 def speak(req: SpeakRequest):
     """
-    鑑定文を読み上げた音声(WAV)を返す(フロントの説明ウィンドウ用)。
+    鑑定文を読み上げた音声(WAV)を返す。別の機器から画面を開いているときは、画面側で
+    これを鳴らす (この PC で開いているときは /speak/play でサーバが鳴らす)。
+    """
+    return Response(content=_speech_audio(req), media_type="audio/wav")
+
+
+@app.post("/speak/play")
+def speak_play(req: SpeakRequest, request: Request):
+    """
+    鑑定文の読み上げを、この PC のスピーカーで鳴らす (画面をこの PC で開いているとき用)。
+    ブラウザの自動再生の制限を受けないので、声だけで鑑定しても鳴る。
+
+    鳴らし始めたら {"played": true} を返す。音声を用意している間に /speak/stop か次の
+    /speak/play が来ていたら、鳴らさずに {"played": false} を返す。鳴らす手段が無い
+    環境では 501 を返す (画面はブラウザで鳴らす方へ切り替える)。
+    """
+    _require_loopback(request, "この PC からだけ鳴らせます")
+    if not _player.available:
+        raise HTTPException(status_code=501, detail="この環境ではサーバで鳴らせません")
+    token = _player.begin()
+    data = _speech_audio(req)
+    try:
+        played = _player.play(data, token)
+    except (playback.PlaybackUnavailable, OSError) as e:  # OSError: afplay を起動できない等
+        raise HTTPException(status_code=501, detail=f"サーバで鳴らせません: {e}") from e
+    return {"played": played}
+
+
+@app.post("/speak/stop")
+def speak_stop(request: Request):
+    """サーバで鳴らしている読み上げを止める (用意中のものも鳴らさない)。"""
+    _require_loopback(request, "この PC からだけ止められます")
+    _player.stop()
+    return {"status": "ok"}
+
+
+def _speech_audio(req: SpeakRequest) -> bytes:
+    """
+    鑑定文を読み上げた音声(WAV)を用意する (/speak と /speak/play の共通部分)。
 
     合成は VOICEVOX ENGINE / macOS の say コマンドで行う(実装: backend/tts.py)。
     /explain のストリーミング中に文ごとの先読み合成(_speak_jobs)が進んでいれば
@@ -427,14 +635,14 @@ def speak(req: SpeakRequest):
         cached = _speak_cache.get(req.label)
         if cached is not None:
             _speak_cache.move_to_end(req.label)
-            return Response(content=cached, media_type="audio/wav")
+            return cached
 
     disk_cached = speak_cache.load(req.label, req.text)
     if disk_cached is not None:
         with _speak_lock:
             _speak_cache[req.label] = disk_cached
             _trim_speak_cache()
-        return Response(content=disk_cached, media_type="audio/wav")
+        return disk_cached
 
     with _speak_lock:
         job = _speak_jobs.get(req.label)
@@ -446,7 +654,7 @@ def speak(req: SpeakRequest):
             cached = _speak_cache.get(req.label)
             if cached is not None:
                 _speak_cache.move_to_end(req.label)
-                return Response(content=cached, media_type="audio/wav")
+                return cached
 
     # 先読みが無かった/間に合わなかった場合の退避路: その場で同期合成する。
     text = req.text.strip()
@@ -460,7 +668,7 @@ def speak(req: SpeakRequest):
         _speak_cache[req.label] = data
         _trim_speak_cache()
     speak_cache.store(req.label, text, data)
-    return Response(content=data, media_type="audio/wav")
+    return data
 
 
 @app.websocket("/ws")
@@ -487,6 +695,86 @@ async def ws_detections(ws: WebSocket):
     except Exception:
         # クライアント切断時の各種例外は握りつぶして終了
         return
+
+
+# 開いている /voice の接続の番号。コマンドは一番新しい接続 (= 最後に開いたタブ) にだけ
+# 送る。タブを2つ開いたまま話すと両方が同じ操作をしてしまうため
+# (理由: docs/adr/0045-voice-commands.md)。
+_voice_conns: set[int] = set()
+_voice_conn_next = 0
+
+# 「別のタブで使用中」をブラウザへ伝える状態。voice の状態に1つ足したもの。
+VOICE_ELSEWHERE = "elsewhere"
+
+
+@app.websocket("/voice")
+async def ws_voice(ws: WebSocket):
+    """
+    音声コマンドの配信。毎回 {"state", "level"} を、聞き取ったときは "cmd" と "word" も
+    添えて送る。音量は鑑定盤の波形の描画に使う (VoiceListener.LEVEL_HZ と同じ頻度)。
+    """
+    global _voice_conn_next
+    await ws.accept()
+    _voice_conn_next += 1
+    me = _voice_conn_next
+    _voice_conns.add(me)
+    # つないだ時点より前に聞き取った言葉は送らない (再接続で古い操作が走らないように)
+    last_seq = _voice.seq
+    interval = 1.0 / voice.LEVEL_HZ
+    try:
+        while True:
+            if _shutting_down.is_set():
+                return
+            owner = me == max(_voice_conns)
+            events = _voice.events(last_seq)
+            if events:
+                last_seq = events[-1][0]
+            if owner:
+                msg = {"state": _voice.state, "level": round(_voice.level, 3)}
+                for _, cmd, word in events:
+                    await ws.send_json({**msg, "cmd": cmd, "word": word})
+                await ws.send_json(msg)
+            else:
+                await ws.send_json({"state": VOICE_ELSEWHERE, "level": 0.0})
+            await asyncio.sleep(interval)
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        return
+    finally:
+        _voice_conns.discard(me)
+
+
+# /shutdown を受け付ける相手。この PC のブラウザからだけ止められるようにする。
+# HOST=0.0.0.0 で公開していても、他の機器からアプリを止められては困るため。
+# "testclient" は FastAPI の TestClient が名乗る相手先 (実際の通信では IP しか来ない)。
+_LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+def _require_loopback(request: Request, detail: str) -> None:
+    """この PC (ループバック) からの要求でなければ 403 にする。"""
+    host = request.client.host if request.client else ""
+    if host not in _LOOPBACK:
+        raise HTTPException(status_code=403, detail=detail)
+
+
+def _request_shutdown() -> None:
+    """Ctrl+C と同じ手順で止める (理由: docs/adr/0032-prompt-shutdown.md)。"""
+    print("[XR Analyze] 終了の指示を受けました")
+    _shutting_down.set()
+    if _uvicorn_server is not None:
+        _uvicorn_server.should_exit = True
+
+
+@app.post("/shutdown")
+async def shutdown(request: Request, background: BackgroundTasks):
+    """
+    アプリを終了する (音声コマンドの「終了」)。応答を返してから止め始める。
+    ブラウザのタブはページの側から閉じられないため、画面の後始末はフロントが行う。
+    """
+    _require_loopback(request, "この PC からだけ終了できます")
+    background.add_task(_request_shutdown)
+    return {"status": "ok"}
 
 
 def _mjpeg_generator(annotate: bool):
@@ -538,10 +826,53 @@ async def video(annotate: bool = True):
     )
 
 
-def main() -> None:
+def _browser_host() -> str:
+    # 0.0.0.0 などで全体に公開していても、自分のブラウザからは 127.0.0.1 で開ける
+    return "127.0.0.1" if config.HOST in ("0.0.0.0", "::", "") else config.HOST
+
+
+def _open_browser_when_ready(server) -> None:
+    """サーバが接続を受け付け始めたらブラウザで画面を開く (exe の既定動作)。"""
+    import webbrowser
+
+    def wait_and_open() -> None:
+        deadline = time.time() + 60
+        while not server.started and time.time() < deadline:
+            if server.should_exit:
+                return
+            time.sleep(0.1)
+        if server.started:
+            # 時刻を付けて毎回別の URL にする。この修正より前の版で、ブラウザに `/` の
+            # 起動画面がキャッシュされたまま残っていても、それを使わせないため
+            webbrowser.open(f"http://{_browser_host()}:{config.PORT}/?t={int(time.time())}")
+
+    threading.Thread(target=wait_and_open, daemon=True).start()
+
+
+def main(argv: list[str] | None = None) -> None:
     import uvicorn
 
-    print(f"[XR Analyze] http://{config.HOST}:{config.PORT}  (model={config.MODEL})")
+    ap = argparse.ArgumentParser(description="XR Analyze backend")
+    ap.add_argument("--no-select", action="store_true",
+                    help="起動画面を出さず、環境変数の設定 (CAM_INDEX/MODEL など) ですぐ検出を始める")
+    ap.add_argument("--no-browser", action="store_true", help="起動後にブラウザを開かない")
+    ap.add_argument("--open-browser", action="store_true", help="起動後にブラウザを開く")
+    args = ap.parse_args(argv)
+    if args.no_select:
+        config.SETUP = False
+    if args.no_browser:
+        config.OPEN_BROWSER = False
+    elif args.open_browser:
+        config.OPEN_BROWSER = True
+
+    if FROZEN:
+        # 名前だけで指定したモデルを ultralytics がカレントへダウンロードするので、
+        # exe の隣 (DATA_DIR) をカレントにして保存先をそろえる
+        # (理由: docs/adr/0042-windows-exe-packaging.md)
+        os.chdir(DATA_DIR)
+
+    model_note = "起動画面で選択" if config.SETUP else config.MODEL
+    print(f"[XR Analyze] http://{_browser_host()}:{config.PORT}  (model={model_note})")
     # timeout_graceful_shutdown を渡さないと、Ctrl+C のあと処理中の /explain や
     # /speak が終わるまで待ち続ける (理由: docs/adr/0032-prompt-shutdown.md)。
     # これは保険として残す。/ws・/video が何らかの理由で自分から抜けられなかった
@@ -554,6 +885,8 @@ def main() -> None:
         timeout_graceful_shutdown=config.SHUTDOWN_GRACE_SEC,
     )
     server = uvicorn.Server(server_config)
+    global _uvicorn_server
+    _uvicorn_server = server
 
     # Ctrl+C (SIGINT) / SIGTERM を受けた"瞬間"に _shutting_down を立てる。
     # uvicorn.Server.handle_exit はシグナルハンドラそのものなので、ここに割り込めば
@@ -567,6 +900,8 @@ def main() -> None:
         original_handle_exit(sig, frame)
 
     server.handle_exit = handle_exit
+    if config.OPEN_BROWSER:
+        _open_browser_when_ready(server)
     try:
         server.run()
     except KeyboardInterrupt:
