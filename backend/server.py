@@ -618,6 +618,88 @@ def speak_play(req: SpeakRequest, request: Request):
     return {"played": played}
 
 
+class ScoutSpeechItem(BaseModel):
+    label: str
+    text: str
+    store: bool = True
+
+
+class ScoutSpeechPrepare(BaseModel):
+    """戦闘力測定の読み上げ (数値 → 反応) を、先に用意しておく依頼。id は画面側が決める。"""
+
+    id: str
+    items: list[ScoutSpeechItem]
+
+
+class ScoutSpeechPlay(BaseModel):
+    id: str
+
+
+# 用意中・用意済みの測定読み上げ。id -> {"done": Event, "wav": bytes | None}。古いものから捨てる。
+_scout_speech_jobs: "OrderedDict[str, dict]" = OrderedDict()
+_scout_speech_lock = threading.Lock()
+_SCOUT_SPEECH_KEEP = 4
+
+
+def _prepare_scout_speech(job: dict, items: list[ScoutSpeechItem]) -> None:
+    """各文を合成して 1 本の WAV につなぐ。1 文が失敗しても、取れた文だけで鳴らす。"""
+    try:
+        parts = []
+        for it in items:
+            try:
+                parts.append(_speech_audio(SpeakRequest(label=it.label, text=it.text, store=it.store)))
+            except HTTPException:
+                continue
+        if parts:
+            job["wav"] = playback.join_wavs(parts)
+    except Exception:
+        job["wav"] = None
+    finally:
+        job["done"].set()
+
+
+@app.post("/speak/scout/prepare")
+def speak_scout_prepare(req: ScoutSpeechPrepare, request: Request):
+    """
+    戦闘力測定の数値と反応の台詞を、カウントアップの間に裏で合成しておく。
+    鳴らすのは /speak/scout/play (理由: docs/adr/0052-power-level-scouter-mode.md)。
+    """
+    _require_loopback(request, "この PC からだけ鳴らせます")
+    if not _player.available:
+        raise HTTPException(status_code=501, detail="この環境ではサーバで鳴らせません")
+    if not req.items:
+        raise HTTPException(status_code=400, detail="読み上げる文がありません")
+    job = {"done": threading.Event(), "wav": None}
+    with _scout_speech_lock:
+        _scout_speech_jobs[req.id] = job
+        while len(_scout_speech_jobs) > _SCOUT_SPEECH_KEEP:
+            _scout_speech_jobs.popitem(last=False)
+    threading.Thread(target=_prepare_scout_speech, args=(job, req.items), daemon=True).start()
+    return {"status": "ok"}
+
+
+@app.post("/speak/scout/play")
+def speak_scout_play(req: ScoutSpeechPlay, request: Request):
+    """用意した測定の読み上げをこの PC のスピーカーで鳴らす。鳴らし始めたら played: true。"""
+    _require_loopback(request, "この PC からだけ鳴らせます")
+    if not _player.available:
+        raise HTTPException(status_code=501, detail="この環境ではサーバで鳴らせません")
+    with _scout_speech_lock:
+        job = _scout_speech_jobs.pop(req.id, None)
+    if job is None:
+        return {"played": False}
+    token = _player.begin()
+    job["done"].wait(timeout=config.TTS_TIMEOUT_SEC * 2)
+    wav = job["wav"]
+    if wav is None:
+        return {"played": False}
+    try:
+        played = _player.play(wav, token)
+    except (playback.PlaybackUnavailable, OSError) as e:
+        raise HTTPException(status_code=501, detail=f"サーバで鳴らせません: {e}") from e
+    return {"played": played}
+
+
 @app.post("/speak/stop")
 def speak_stop(request: Request):
     """サーバで鳴らしている読み上げを止める (用意中のものも鳴らさない)。"""

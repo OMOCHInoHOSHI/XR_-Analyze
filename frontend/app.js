@@ -1324,6 +1324,10 @@ function stopScoutSpeech() {
   scoutSpeechSeq++;
   const group = scoutSpeech;
   scoutSpeech = null;
+  if (scoutServerSpeaking) {
+    scoutServerSpeaking = false;
+    fetch("/speak/stop", { method: "POST" }).catch(() => {});
+  }
   if (!group) return;
   if (group.number) stopScoutSpeechEntry(group.number);
   if (group.reaction) stopScoutSpeechEntry(group.reaction);
@@ -1367,25 +1371,76 @@ function fetchScoutSpeechEntry(seq, slot, label, text, store) {
 
 // カウントアップの裏で数値と反応を並行して頼んでおく。計測不能 (tier 3) は
 // 数値を持たないので反応だけを取る。キャッシュに載せるのは反応の側だけ。
-function prefetchScoutSpeech(reading) {
-  stopScoutSpeech();
-  const seq = scoutSpeechSeq;
-  const group = { seq, number: null, reaction: null, playing: null };
-  scoutSpeech = group;
+// 画面をこの PC で開いているときは、サーバに用意だけさせて PC のスピーカーで鳴らす
+// (ブラウザの自動再生の制限を受けない。理由: docs/adr/0051-server-side-speech-playback.md)。
+function scoutSpeechItems(reading) {
+  const items = [];
   // 数値は値ごとに文が変わるので永続キャッシュに載せない。
   if (!reading.unmeasurable) {
-    group.number = fetchScoutSpeechEntry(
-      seq, "number", "scout-number",
-      "戦闘力……" + PowerLevel.numberToJapanese(reading.power), false
-    );
+    items.push({
+      slot: "number", label: "scout-number",
+      text: "戦闘力……" + PowerLevel.numberToJapanese(reading.power), store: false,
+    });
   }
   // 反応は階層ごとに固定の文なのでキャッシュに載せる。
   const reactionText = PowerLevel.SCOUT_REACTIONS[reading.tier];
   if (reactionText) {
-    group.reaction = fetchScoutSpeechEntry(
-      seq, "reaction", "scout-react-" + reading.tier, reactionText, true
-    );
+    items.push({
+      slot: "reaction", label: "scout-react-" + reading.tier, text: reactionText, store: true,
+    });
   }
+  return items;
+}
+
+// サーバで鳴らしている測定の読み上げがあるか (止めるときに /speak/stop を送るかの判断)。
+let scoutServerSpeaking = false;
+
+function prefetchScoutSpeech(reading) {
+  stopScoutSpeech();
+  const seq = scoutSpeechSeq;
+  const group = { seq, number: null, reaction: null, playing: null, serverId: null, reading };
+  scoutSpeech = group;
+  if (speakOnServer) {
+    prepareScoutSpeechOnServer(group, reading);
+    return;
+  }
+  startScoutBrowserPrefetch(group, reading);
+}
+
+function startScoutBrowserPrefetch(group, reading) {
+  for (const it of scoutSpeechItems(reading)) {
+    group[it.slot] = fetchScoutSpeechEntry(group.seq, it.slot, it.label, it.text, it.store);
+  }
+}
+
+function prepareScoutSpeechOnServer(group, reading) {
+  const id = `${Date.now()}-${group.seq}`;
+  group.serverId = id;
+  const fallBack = (noServer) => {
+    if (noServer) speakOnServer = false;
+    // 待つ間に止めた・次の対象へ移った場合は何もしない。
+    if (scoutSpeech !== group || group.seq !== scoutSpeechSeq || !group.serverId) return;
+    group.serverId = null;
+    startScoutBrowserPrefetch(group, reading);
+    // すでに鳴らす段階まで進んでいたら、ブラウザで鳴らし直す。
+    if (group.playing === "server") {
+      group.playing = null;
+      playScoutSpeech();
+    }
+  };
+  fetch("/speak/scout/prepare", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id,
+      items: scoutSpeechItems(reading).map(({ label, text, store }) => ({ label, text, store })),
+    }),
+  })
+    .then((r) => {
+      if (r.status === 501) fallBack(true);   // この環境ではサーバで鳴らせない
+      else if (!r.ok) fallBack(false);
+    })
+    .catch(() => fallBack(false));
 }
 
 // 先読みが届いた時点の再生。二重再生を防ぐため、entry.audio があれば何もしない。
@@ -1446,6 +1501,10 @@ function finishScoutSpeech(group) {
 function playScoutSpeech() {
   const group = scoutSpeech;
   if (!group || group.seq !== scoutSpeechSeq || group.playing) return;
+  if (group.serverId) {
+    playScoutSpeechOnServer(group);
+    return;
+  }
   const number = group.number;
   if (number && !number.failed) {
     group.playing = "number";
@@ -1454,6 +1513,33 @@ function playScoutSpeech() {
     return;
   }
   playScoutReaction(group);
+}
+
+// サーバが用意した数値と反応を、PC のスピーカーで続けて鳴らす。鳴らし始めたら
+// 画面側の状態は空にする (止めるときは scoutServerSpeaking で /speak/stop を送る)。
+function playScoutSpeechOnServer(group) {
+  group.playing = "server";
+  scoutServerSpeaking = true;
+  fetch("/speak/scout/play", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: group.serverId }),
+  })
+    .then((r) => {
+      if (r.status === 501) {
+        speakOnServer = false;
+        scoutServerSpeaking = false;
+        if (scoutSpeech === group && group.seq === scoutSpeechSeq && group.serverId) {
+          group.serverId = null;
+          group.playing = null;
+          startScoutBrowserPrefetch(group, group.reading);
+          playScoutSpeech();
+        }
+        return;
+      }
+      finishScoutSpeech(group);
+    })
+    .catch(() => finishScoutSpeech(group));   // 読み上げの失敗は表示に影響させない
 }
 
 // --- 画像対応 LLM による体格判定 (#24・段階2) --------------------------------

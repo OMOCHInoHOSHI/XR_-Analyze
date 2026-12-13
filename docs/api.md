@@ -22,6 +22,8 @@
 | POST | `/speak` | 鑑定文の読み上げ音声(WAV)を返す (VOICEVOX または macOS の `say`)。別の機器から開いた画面が自分で鳴らす用 |
 | POST | `/speak/play` | 鑑定文の読み上げを**この PC のスピーカーで**鳴らす。本文は `/speak` と同じ。鳴らし始めたら `{"played": true}`、用意中に止められたら `false`。この PC からだけ (他は 403)。鳴らせない環境では 501 |
 | POST | `/speak/stop` | `/speak/play` で鳴らしている読み上げを止める。この PC からだけ |
+| POST | `/speak/scout/prepare` | 戦闘力測定の読み上げ (数値 → 反応) を、`id` と文のリスト `items` (`label` / `text` / `store`) から裏で合成して 1 本につなぐ。この PC からだけ。鳴らせない環境では 501 |
+| POST | `/speak/scout/play` | `prepare` した `id` の読み上げをこの PC のスピーカーで鳴らす。鳴らし始めたら `{"played": true}`。止められた・用意できなかったときは `false`。止めるのは `/speak/stop` |
 | WS | `/voice` | 音声コマンド: マイクの音量と聞き取った言葉を約30回/秒で配信。最後に開いた接続にだけ送る (下記) |
 | POST | `/shutdown` | アプリを終了する (音声の「終了」)。この PC (ループバック) からの要求だけ受け付け、他は 403 |
 | POST | `/physique` | 人の枠を切り抜いて体格を判定 (画像対応 Ollama。戦闘力測定の段階2) |
