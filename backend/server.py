@@ -413,6 +413,10 @@ class SpeakRequest(BaseModel):
     store: bool = True
 
 
+# store=False (測定値の読み上げ) の同時合成数の上限。
+_number_speak_slots = threading.Semaphore(2)
+
+
 @app.post("/speak")
 def speak(req: SpeakRequest):
     """
@@ -442,7 +446,9 @@ def speak(req: SpeakRequest):
         if not text:
             raise HTTPException(status_code=400, detail="読み上げる文がありません")
         try:
-            data = tts.synthesize(text)
+            # 同時合成数を絞り、素早い再ターゲットで VOICEVOX が詰まるのを防ぐ。
+            with _number_speak_slots:
+                data = tts.synthesize(text)
         except tts.TTSUnavailable as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
         return Response(content=data, media_type="audio/wav")
@@ -490,6 +496,9 @@ def speak(req: SpeakRequest):
 # 画像推論 (Ollama VISION_MODEL) の直列化ロック。同時に複数の体格判定が走って
 # VRAM を奪い合わないようにする。snapshot() はロックの外で取ってよい。
 _physique_lock = threading.Lock()
+# 最新の要求番号。ロック待ちの間に新しい要求が来た古い要求は推論せず捨てる。
+_physique_seq_lock = threading.Lock()
+_physique_latest = 0
 
 
 class PhysiqueBox(BaseModel):
@@ -530,8 +539,15 @@ def physique(req: PhysiqueRequest):
         _clamp01(req.box.w),
         _clamp01(req.box.h),
     )
+    global _physique_latest
+    with _physique_seq_lock:
+        _physique_latest += 1
+        my_seq = _physique_latest
     try:
         with _physique_lock:
+            # 待つ間に新しい要求が来ていたら、この要求は中断済みとみなして推論しない。
+            if my_seq != _physique_latest:
+                raise HTTPException(status_code=503, detail="新しい要求に置き換えられました")
             key = physique_mod.classify(frame, clamped_box)
     except physique_mod.PhysiqueUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e)) from e

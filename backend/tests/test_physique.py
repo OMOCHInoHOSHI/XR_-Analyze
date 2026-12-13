@@ -102,6 +102,17 @@ def test_classify_raises_on_unknown_response(monkeypatch, capsys):
     assert "[physique]" in capsys.readouterr().out
 
 
+def test_classify_raises_when_model_says_unknown(monkeypatch):
+    # 判断不能は「標準」にせず、フロントを段階1へフォールバックさせる。
+    monkeypatch.setattr(
+        physique_mod.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _FakeResponse(_chat_json("不明")),
+    )
+    with pytest.raises(physique_mod.PhysiqueUnavailable):
+        physique_mod.classify(_dummy_frame(), (0.2, 0.2, 0.4, 0.5))
+
+
 # --- 通信エラー・タイムアウト・不正JSON ---
 
 @pytest.mark.parametrize(

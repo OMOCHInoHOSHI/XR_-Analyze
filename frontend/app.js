@@ -300,6 +300,7 @@ if (DEBUG_THEME_KEYS) stage.dataset.theme = THEMES[themeIndex].id;
 // (理由: docs/adr/0012-lock-tracking-by-iou.md, docs/adr/0020-arrow-target-navigation.md)
 const SEL_GRACE_MS = 2000;   // 見失ってもこの間は最後の枠を残す。過ぎたら自動解除
 const SEL_IOU_SAME = 0.1;    // 同じラベルなら緩めに一致とみなす
+const SEL_IOU_SAME_HUMAN = 0.6; // person と man など別ラベルの人は、ほぼ重なるときだけ同一とみなす
 const SEL_IOU_ANY = 0.4;     // ラベルが揺れた場合は重なりを厳しく見る
 let sel = null;          // 選択/固定中の枠(検出1件のコピー)。null なら照準ベース
 let selLocked = false;   // true なら固定(Enter済み)、false なら選択中
@@ -1036,8 +1037,11 @@ function drawScoutReading(target) {
 function isSameScoutTarget(reading, target) {
   if (iou(reading.box, target) < SEL_IOU_SAME) return false;
   if (reading.label === target.label) return true;
+  // ラベルが違う人どうしは、ほぼ同じ位置に重なるときだけ同一人物とみなす。
+  // 緩い閾値のままだと、近くに立つ別の人へ視線を移しても値が引き継がれてしまう。
   return PowerLevel.humanClassOf(reading.label) !== null
-    && PowerLevel.humanClassOf(target.label) !== null;
+    && PowerLevel.humanClassOf(target.label) !== null
+    && iou(reading.box, target) >= SEL_IOU_SAME_HUMAN;
 }
 
 // --- 電子音 (WebAudio で自作) ------------------------------------------------
@@ -1295,9 +1299,9 @@ function playScoutSpeechNow(entry) {
   const group = scoutSpeech;
   if (!group || group.seq !== scoutSpeechSeq || entry.seq !== group.seq) return;
   if (!entry.url || entry.audio) return;
-  const stage = group.number === entry ? "number" : "reaction";
+  const slot = group.number === entry ? "number" : "reaction";
   entry.playOnReady = false;
-  group.playing = stage;
+  group.playing = slot;
   const a = new Audio(entry.url);
   entry.audio = a;
   // 最後まで鳴り終えた分はその場で解放する。途中で止めた分は stopScoutSpeech が始末する。
@@ -1305,17 +1309,17 @@ function playScoutSpeechNow(entry) {
     if (entry.audio === a) entry.audio = null;
     revokeScoutSpeechUrl(entry);
     if (scoutSpeech !== group || group.seq !== scoutSpeechSeq) return;
-    if (group.playing !== stage) return;
-    if (stage === "number") playScoutReaction(group);
+    if (group.playing !== slot) return;
+    if (slot === "number") playScoutReaction(group);
     else finishScoutSpeech(group);
   });
   a.play().catch(() => {
     // 自動再生が拒否されても黙って諦める。数値が鳴らせないなら反応だけに進む。
     if (scoutSpeech !== group || group.seq !== scoutSpeechSeq) return;
-    if (group.playing !== stage || entry.audio !== a) return;
+    if (group.playing !== slot || entry.audio !== a) return;
     entry.audio = null;
     revokeScoutSpeechUrl(entry);
-    if (stage === "number") playScoutReaction(group);
+    if (slot === "number") playScoutReaction(group);
     else finishScoutSpeech(group);
   });
 }
@@ -1378,6 +1382,10 @@ function applyScoutPhysique(reading, physiqueKey) {
   }
   // 段階1と同じ分類なら引き直さない (値と階層を保ち、無駄なジャンプを避ける)。
   if (physiqueKey === reading.physique) return;
+  // ラベルが子ども・赤子と分かっているのに、画像の判定が大人の分類を返したら採らない。
+  // 引き直すと大人の分布になり、階層が上がってしまう。
+  const youngKeys = ["baby", "child"];
+  if (youngKeys.includes(reading.physique) && !youngKeys.includes(physiqueKey)) return;
   const next = PowerLevel.drawHumanPower(physiqueKey);
   reading.power = next.power;
   reading.tier = next.tier;
@@ -1414,6 +1422,7 @@ function requestScoutPhysique(reading) {
       scoutVisionReq = null;
       if (scoutReading !== reading || reading.settled) return;
       if (json && typeof json.physique === "string") {
+        reading.visionDone = true;
         applyScoutPhysique(reading, json.physique);
       }
     })
@@ -1557,7 +1566,8 @@ function startScoutCountUp(reading) {
   renderScoutReadout();
   scoutAnim.raf = requestAnimationFrame(scoutCountFrame);
   startScoutTick();
-  if (reading.physique !== null) requestScoutPhysique(reading);
+  // 体格判定の結果をすでに受け取っていれば、やり直しでは再度問い合わせない。
+  if (reading.physique !== null && !reading.visionDone) requestScoutPhysique(reading);
 }
 
 // target は visibleBoxes が返した「今表示している1件」。null なら値も落とす。
@@ -1586,8 +1596,14 @@ function updateScoutReading(target) {
     // 最終値から出す (カウントアップも音もやり直さない)。
     if (scoutReading && isSameScoutTarget(scoutReading, target)) {
       scoutReading.box = scoutBoxOf(target);
-      scoutReading.lost = true;
-      scoutReading.settled = true;
+      // カウントアップの途中だった場合は settled を立てない。戻ったときに
+      // 最初からやり直し、読み上げと体格判定を失わないようにする。
+      if (scoutAnim && scoutAnim.reading === scoutReading) {
+        scoutReading.lost = true;
+      } else {
+        scoutReading.lost = true;
+        scoutReading.settled = true;
+      }
     } else {
       scoutReading = null;
     }
@@ -1600,7 +1616,8 @@ function updateScoutReading(target) {
     if (scoutReading.lost) {
       // 猶予内に戻った。最終値を即座に出し直す (カウントアップも音もやり直さない)。
       scoutReading.lost = false;
-      showSettledScout(scoutReading);
+      if (scoutReading.settled) showSettledScout(scoutReading);
+      else startScoutCountUp(scoutReading); // 途中で見失っていた: 値は保ち、最初から駆け上げ直す
     }
     return;
   }

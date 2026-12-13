@@ -34,12 +34,14 @@ _LABEL_TO_KEY: tuple[tuple[str, str], ...] = (
     ("子ども", "child"),
     ("赤子", "baby"),
 )
+# 判断不能の宣言。通常の結果として返さず、フロントを段階1へフォールバックさせる。
+_UNKNOWN_WORD = "不明"
 
 _PROMPT = (
     "画像に写っている人物の体格を、次の6語から1つだけ選んでください: "
     "巨漢, 筋肉質, 標準, 小柄, 子ども, 赤子。"
     "出力は選んだ語1つだけ。説明・記号・改行は書かない。"
-    "人物が写っていない・判断できない場合も「標準」と出力する。"
+    "人物が写っていない・判断できない場合は「不明」と出力する。"
 )
 
 # 切り抜き時の各辺の余白比率 (枠の幅・高さに対する比。各辺12%で合計約124%)。
@@ -109,7 +111,8 @@ def _parse_physique(content: str) -> str:
         if pos >= 0 and (best_pos is None or pos < best_pos):
             best_pos = pos
             best_key = key
-    if best_key is not None:
+    unknown_pos = cleaned.find(_UNKNOWN_WORD)
+    if best_key is not None and not (unknown_pos >= 0 and unknown_pos < best_pos):
         return best_key
 
     preview = content.strip().replace("\n", " ")[:40]
@@ -138,7 +141,7 @@ def classify(frame: np.ndarray, box: tuple[float, float, float, float]) -> str:
         "stream": False,
         "think": False,
         "keep_alive": config.OLLAMA_KEEP_ALIVE,
-        "options": {"temperature": 0, "num_predict": 8},
+        "options": {"temperature": 0, "num_predict": 24},
     }).encode("utf-8")
     req = urllib.request.Request(
         f"{config.OLLAMA_URL.rstrip('/')}/api/chat",
