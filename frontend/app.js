@@ -763,7 +763,6 @@ function lockOn(target) {
     const next = drawScoutReading(target);
     scoutReading = next;
     if (next) {
-      next.lost = false;
       startScoutCountUp(next);
     } else {
       clearScoutReading();
@@ -1057,7 +1056,13 @@ function visibleBoxes(dets, r) {
       selLostAt = Date.now();
       // 新フレームが来なくても猶予切れで解除されるよう、期限後の描き直しを予約する。
       selGraceTimer = setTimeout(repaint, SEL_GRACE_MS + 50);
-    } else if (!explainOpen && Date.now() - selLostAt >= SEL_GRACE_MS) {
+    } else if (
+      // 測定モードの固定は明示的な解除まで残す。一度始めた測定を対象の
+      // 見失いで中断しない (理由: docs/adr/0052-power-level-scouter-mode.md)。
+      !(mode === MODE_SCOUT && selLocked)
+      && !explainOpen
+      && Date.now() - selLostAt >= SEL_GRACE_MS
+    ) {
       // 窓(読み上げ中の説明ウィンドウ)が開いている間は自動解除しない。対象が
       // カメラから外れても、開いている間は鑑定を継続中として扱う
       // (理由: docs/adr/0028-readout-holds-the-target.md)。窓を閉じたときの
@@ -1087,7 +1092,7 @@ function visibleBoxes(dets, r) {
 // (理由: docs/adr/0052-power-level-scouter-mode.md)。値を引くのは #18、カウント
 // アップ・電子音・位置決めは #19 の担当。
 // 測定値は固定中だけ持つ。照準や矢印で選んでいるだけでは null のまま。
-let scoutReading = null;   // { label, box, power, tier, unmeasurable, physique, lost, settled }
+let scoutReading = null;   // { label, box, power, tier, unmeasurable, physique, settled }
 
 // カウントアップは約1.5秒で 0 から測定値まで駆け上がる。計測不能は値を持たない
 // ため、上限 (SCOUT_MAX) まで駆け上がってから「計測不能」へ切り替える (#20)。
@@ -1132,19 +1137,6 @@ function drawScoutReading(target) {
     // 画像での体格判定 (#24) が分類を差し替えられるよう、人が使ったキーを残す。
     physique,
   };
-}
-
-// 今の読取値と対象が同じものか。枠の重なりが同じ対象とみなせる範囲で、かつ
-// ラベルが同じか、両方とも人なら同じ対象として扱う。YOLOE-pf が同じ人物に
-// person と man を重ねて出す場合に、値がちらつくのを防ぐ (ADR-0052 の「未確認」)。
-function isSameScoutTarget(reading, target) {
-  if (iou(reading.box, target) < SEL_IOU_SAME) return false;
-  if (reading.label === target.label) return true;
-  // ラベルが違う人どうしは、ほぼ同じ位置に重なるときだけ同一人物とみなす。
-  // 緩い閾値のままだと、近くに立つ別の人へ視線を移しても値が引き継がれてしまう。
-  return PowerLevel.humanClassOf(reading.label) !== null
-    && PowerLevel.humanClassOf(target.label) !== null
-    && iou(reading.box, target) >= SEL_IOU_SAME_HUMAN;
 }
 
 // --- 電子音 (WebAudio で自作) ------------------------------------------------
@@ -1643,8 +1635,8 @@ function clearScoutFault() {
 }
 
 // 振り切れたとき (#20)。上限まで駆け上がったあと、数秒だけノイズ・ひび割れ・
-// 「計測不能」を出して通常表示へ戻す。停止経路 (選び替え・解除・見失い・モード
-// 切替・調整入り) はすべて stopScoutCountUp() を通るので、そこで即座に消える。
+// 「計測不能」を出して通常表示へ戻す。停止経路 (選び替え・解除・モード切替・
+// 調整入り) はすべて stopScoutCountUp() を通るので、そこで即座に消える。
 function onScoutOverflow(reading) {
   stage.dataset.fault = "on";
   scoutEl.classList.add("fault");
@@ -1655,7 +1647,7 @@ function onScoutOverflow(reading) {
 }
 
 // --- カウントアップと表示のライフサイクル ------------------------------------
-// 測定の値・表示・音をすべて捨てる。固定の解除・選択の切り替え・見失いで使う。
+// 測定の値・表示・音をすべて捨てる。固定の解除・選択の切り替え・モード切替で使う。
 function clearScoutReading() {
   stopScoutCountUp();
   scoutReading = null;
@@ -1663,7 +1655,7 @@ function clearScoutReading() {
 
 // 表示と音を止める。値 (scoutReading) は呼び出し側が決める。
 // settled はここでは立てない (選択変更・解除では確定扱いにしない)。
-// 故障表示 (#20) もここで消す。呼び出し側は全停止経路 (選び替え・解除・見失い・
+// 故障表示 (#20) もここで消す。呼び出し側は全停止経路 (選び替え・解除・
 // モード切替・調整入り) がこの関数を通るため、消し忘れが起きない。
 function stopScoutCountUp() {
   clearScoutFault();
@@ -1672,22 +1664,12 @@ function stopScoutCountUp() {
     scoutAnim = null;
   }
   stopScoutSound();
-  // 測定値の読み上げも同じ停止経路で止める (選び替え・解除・見失い・モード切替・
+  // 測定値の読み上げも同じ停止経路で止める (選び替え・解除・モード切替・
   // 調整入りはすべてここを通る)。遅れて届く音声も seq で捨てる。
   stopScoutSpeech();
   stopScoutVision();
   scoutEl.classList.remove("on");
   scoutEl.classList.remove("above");
-}
-
-// 見失いから戻ったときなど、カウントアップも音もやり直さず最終値だけを出す。
-function showSettledScout(reading) {
-  stopScoutCountUp();
-  reading.settled = true;
-  sValue.textContent = reading.unmeasurable ? "計測不能" : String(reading.power);
-  sTier.textContent = PowerLevel.TIER_NAMES[reading.tier];
-  scoutEl.classList.add("on");
-  renderScoutReadout();
 }
 
 // 枠の下中央 (枠の下端が画面の約72%より下なら枠の上) へ読み取り値を置く。
@@ -1746,7 +1728,6 @@ function startScoutCountUp(reading) {
   // 変わったら新しい値で先読みをやり直す)。
   prefetchScoutSpeech(reading);
   reading.settled = false;
-  reading.lost = false;
   const duration = reading.physique !== null ? SCOUT_VISION_MS : SCOUT_COUNT_MS;
   const to = reading.unmeasurable ? SCOUT_MAX : reading.power;
   scoutAnim = {
@@ -1769,8 +1750,9 @@ function startScoutCountUp(reading) {
 // target は visibleBoxes が返した「今表示している1件」。
 // 測るのは Enter で固定した対象だけで、照準で狙っただけ・矢印で選んだだけでは
 // 値も音も出さない (固定時の抽選と開始は lockOn が行う)。
-// 見失い中は表示と音だけ止め、猶予内に戻ったら最終値を出し直す
-// (理由: docs/adr/0028-readout-holds-the-target.md)。
+// 一度始めた測定は、対象を見失ったり追従先のラベルが揺らいだりしても
+// 中断・やり直しをせず、最後まで続ける。枠だけ今の位置 (見失い中は最後の位置)
+// に合わせ、固定の解除は明示的な操作でだけ行う。
 function updateScoutReading(target) {
   if (mode !== MODE_SCOUT) return;
   // 固定していない (照準・選択中)。前の測定が残っていれば止めて値も捨てる。
@@ -1778,43 +1760,14 @@ function updateScoutReading(target) {
     if (scoutReading || scoutAnim || scoutSpeech) clearScoutReading();
     return;
   }
-  if (!target) {
-    // 固定中の対象が描画から消えた (通常は visibleBoxes の猶予切れで clearSel 済み)。
-    if (scoutReading) clearScoutReading();
-    return;
-  }
-  if (target._state === "lost") {
-    // 値は保つが、戻るまで画面には出さない。途中で見失っても、戻ったときは
-    // 最終値から出す (カウントアップも音もやり直さない)。
-    if (scoutReading && isSameScoutTarget(scoutReading, target)) {
-      scoutReading.box = scoutBoxOf(target);
-      // カウントアップの途中だった場合は settled を立てない。戻ったときに
-      // 最初からやり直し、読み上げと体格判定を失わないようにする。
-      if (scoutAnim && scoutAnim.reading === scoutReading) {
-        scoutReading.lost = true;
-      } else {
-        scoutReading.lost = true;
-        scoutReading.settled = true;
-      }
-    } else {
-      scoutReading = null;
-    }
-    stopScoutCountUp();
-    return;
-  }
-  if (scoutReading && isSameScoutTarget(scoutReading, target)) {
-    // 同じ対象を追従している間は、最初に引いた値を保つ。枠だけ今の位置へ合わせる。
+  if (!target) return;
+  if (scoutReading) {
+    // 固定中は最初に引いた値と進行中のカウントアップ・読み上げを保つ。
+    // 枠だけ今の位置に合わせる (見失い中は最後の検出位置のまま)。
     scoutReading.box = scoutBoxOf(target);
-    if (scoutReading.lost) {
-      // 猶予内に戻った。最終値を即座に出し直す (カウントアップも音もやり直さない)。
-      scoutReading.lost = false;
-      if (scoutReading.settled) showSettledScout(scoutReading);
-      else startScoutCountUp(scoutReading); // 途中で見失っていた: 値は保ち、最初から駆け上げ直す
-    }
     return;
   }
   // 固定中の対象に値が無い場合の保険 (通常は lockOn が固定時に引いて開始している)。
-  // 別の対象へ変わっていたら引き直し、頭からカウントアップする。
   const next = drawScoutReading(target);
   scoutReading = next;
   if (!next) {
@@ -1822,7 +1775,6 @@ function updateScoutReading(target) {
     stopScoutCountUp();
     return;
   }
-  next.lost = false;
   startScoutCountUp(next);
 }
 
