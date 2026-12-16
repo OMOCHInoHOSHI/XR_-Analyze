@@ -1288,9 +1288,9 @@ function playScoutFaultNoise() {
 
 // --- 測定値の読み上げ (#22) と階層の反応 (#23) ------------------------------
 // カウントアップが止まったら「戦闘力……五万三千」と読み上げ、続けて階層ごとの
-// 反応の台詞を読み上げる。数値は毎回変わるため /speak へ store:false を付け、
-// メモリ・ディスクのキャッシュに載せない。反応は階層ごとに固定の文なので
-// store:true でキャッシュしてよい
+// 反応の台詞を1文読み上げる。数値は毎回変わるため /speak へ store:false を付け、
+// メモリ・ディスクのキャッシュに載せない。反応は文面が固定の台詞を階層ごとに
+// 何文か持つだけなので、store:true でキャッシュしてよい
 // (理由: docs/adr/0039-speak-persistent-cache.md / docs/adr/0052-power-level-scouter-mode.md)。
 // 説明ウィンドウ用の speak()/speakSeq/speakAudio とは状態を分ける。両モードは
 // 排他なので、音が重なることはない。
@@ -1369,7 +1369,7 @@ function fetchScoutSpeechEntry(seq, slot, label, text, store) {
   return entry;
 }
 
-// カウントアップの裏で数値と反応を並行して頼んでおく。計測不能 (tier 3) は
+// カウントアップの裏で数値と反応を並行して頼んでおく。計測不能 (振り切れ) は
 // 数値を持たないので反応だけを取る。キャッシュに載せるのは反応の側だけ。
 // 画面をこの PC で開いているときは、サーバに用意だけさせて PC のスピーカーで鳴らす
 // (ブラウザの自動再生の制限を受けない。理由: docs/adr/0051-server-side-speech-playback.md)。
@@ -1382,11 +1382,11 @@ function scoutSpeechItems(reading) {
       text: "戦闘力……" + PowerLevel.numberToJapanese(reading.power), store: false,
     });
   }
-  // 反応は階層ごとに固定の文なのでキャッシュに載せる。
-  const reactionText = PowerLevel.SCOUT_REACTIONS[reading.tier];
-  if (reactionText) {
+  // 反応は階層ごとの台詞から1つ選ぶ。文面が固定なのでキャッシュに載せる。
+  const reaction = PowerLevel.pickScoutReaction(reading.tier);
+  if (reaction) {
     items.push({
-      slot: "reaction", label: "scout-react-" + reading.tier, text: reactionText, store: true,
+      slot: "reaction", label: reaction.label, text: reaction.text, store: true,
     });
   }
   return items;

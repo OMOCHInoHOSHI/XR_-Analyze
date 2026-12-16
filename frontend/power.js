@@ -110,18 +110,49 @@
     elephant: 1500,
   });
 
-  // 階層の表示名。添字が tierOfPower の戻り値と対応する (3 は振り切れ)。
-  const TIER_NAMES = Object.freeze(["一般人", "手練れ", "達人", "計測不能"]);
+  // 階層の表示名。添字が tierOfPower の戻り値と対応する。
+  // 並びは低い順で、最後の「計測不能」だけが値を持たない振り切れ。
+  const TIER_NAMES = Object.freeze(["一般人", "手練れ", "達人", "怪物", "計測不能"]);
+  // 振り切れの添字。確率表の最後の列と、値を持たない判定がここを指す。
+  const TIER_UNMEASURABLE = TIER_NAMES.length - 1;
 
-  // 階層ごとの反応の台詞 (#23)。添字が tierOfPower の戻り値と対応する。
-  // 作品固有の決め台詞は使わず、この表の文だけを読み上げる。階層ごとに固定なので
-  // 読み上げ音声は永続キャッシュに載せてよい (理由: docs/adr/0052-power-level-scouter-mode.md)。
-  // 文の前後の間は「……」や読点を本文に含めて、そのまま VOICEVOX へ渡す。
+  // 階層ごとの反応の台詞 (#23)。添字が tierOfPower の戻り値と対応し、
+  // 各階層の中から測定のたびに1文を選ぶ。文面が固定なので読み上げ音声は
+  // 永続キャッシュに載せてよい (理由: docs/adr/0052-power-level-scouter-mode.md)。
+  // 文の前後の間は「……」や読点を本文に含め、そのまま VOICEVOX へ渡す。
+  // 台詞中の数値は読みを固定するため漢数字で書く。一般人枠の「たったの5か」だけは
+  // 原文どおり算用数字のまま (VOICEVOX が「ご」と読むことを確認済み)。
   const SCOUT_REACTIONS = Object.freeze([
-    "……取るに足らん",
-    "ほう、なかなかやるな",
-    "な、なんだこの数値は……!?",
-    "……計測不能だと?",
+    // 0 一般人 (5〜499)
+    Object.freeze([
+      "戦闘力… たったの5か… ゴミめ…",
+      "フン...雑魚め...",
+      "……取るに足らんな",
+    ]),
+    // 1 手練れ (500〜2999)
+    Object.freeze([
+      "そこそこやるようだな",
+      "ほう？なかなかやるな",
+      "地球人にしては一丁前だな",
+    ]),
+    // 2 達人 (3000〜7999)
+    Object.freeze([
+      "バカなっ！！！ 戦闘力があがっていく！！！",
+      "こいつにこの数値はありえない！故障に違いない！！",
+      "な、なんだこの数値は……!?",
+      "……戦闘力五千以上だ...！",
+    ]),
+    // 3 怪物 (8000〜)
+    Object.freeze([
+      "は、八千以上……！？ そりゃあマチガイだぜ、故障だ！！",
+      "なに！？ 九千…一万……",
+      "き、貴様……どうやってこんな力を手にいれた！",
+      "き…きさま…どうしてそんなに戦闘力が変化できるんだ…！？",
+    ]),
+    // 4 計測不能 (振り切れ)
+    Object.freeze([
+      "……計測不能だと?",
+    ]),
   ]);
 
   // 人をラベルだけで体格の分類に分ける。小柄・筋肉質・巨漢は画像での判定 (#24) に
@@ -136,29 +167,35 @@
     woman: "normal",
   });
 
-  // 階層の境目。人は 5〜500 が一般人、500〜1万が手練れ、1万〜100万が達人。
+  // 階層の境目。人は 5〜500 が一般人、500〜3000 が手練れ、3000〜8000 が達人、
+  // 8000〜100万が怪物。動物は 1 から始まるので、1〜4 も一般人に入る。
   const TIER_TRAINED = 500;
-  const TIER_MASTER = 10000;
+  const TIER_MASTER = 3000;
+  const TIER_MONSTER = 8000;
 
-  // 体格の分類ごとの階層の確率 (%)。並びは [一般人, 手練れ, 達人, 計測不能]。
+  // 体格の分類ごとの階層の確率 (%)。並びは
+  // [一般人, 手練れ, 達人, 怪物, 計測不能]。
   // 段階1で使うのは baby / child / normal だけで、残り3つは画像での体格判定 (#24) が
   // 小柄・筋肉質・巨漢を返せるようになったときのために先に用意しておく。
+  // 達人と怪物の合計は、以前の「達人 (1万〜)」の確率をそのまま2つに割った値。
   // 値は docs/adr/0052-power-level-scouter-mode.md の「判断基準の強さ: 中」の表。
   const PHYSIQUE_PROB = Object.freeze({
-    baby: Object.freeze([93, 5, 1.5, 0.5]),
-    child: Object.freeze([85, 10, 4, 1]),
-    slim: Object.freeze([80, 14, 5, 1]),
-    normal: Object.freeze([70, 22, 6, 2]),
-    muscular: Object.freeze([40, 40, 17, 3]),
-    large: Object.freeze([35, 45, 17, 3]),
+    baby: Object.freeze([93, 5, 0.9, 0.6, 0.5]),
+    child: Object.freeze([85, 10, 2.4, 1.6, 1]),
+    slim: Object.freeze([80, 14, 3, 2, 1]),
+    normal: Object.freeze([70, 22, 3.5, 2.5, 2]),
+    muscular: Object.freeze([40, 40, 10, 7, 3]),
+    large: Object.freeze([35, 45, 10, 7, 3]),
   });
 
   // 階層ごとの値の帯 (下端, 上端)。上端は次の階層の下端と重なる。
-  // 引くときは上端から1を引くので、実際に人が取り得る最大は 499 / 9999 / 999999。
+  // 引くときは上端から1を引くので、実際に人が取り得る最大は
+  // 499 / 2999 / 7999 / 999999。
   const HUMAN_TIER_RANGES = Object.freeze([
     Object.freeze([5, TIER_TRAINED]),
     Object.freeze([TIER_TRAINED, TIER_MASTER]),
-    Object.freeze([TIER_MASTER, 1000000]),
+    Object.freeze([TIER_MASTER, TIER_MONSTER]),
+    Object.freeze([TIER_MONSTER, 1000000]),
   ]);
 
   // 動物の値の揺らぎ。枠の面積の平方根を代表寸法とみなし、0.5 (画面の半分) で
@@ -178,9 +215,25 @@
   }
 
   function tierOfPower(value) {
+    if (value >= TIER_MONSTER) return 3;
     if (value >= TIER_MASTER) return 2;
     if (value >= TIER_TRAINED) return 1;
     return 0;
+  }
+
+  // 階層に合う反応を1つ選ぶ。label は永続キャッシュのキーで、階層と
+  // 階層内の並び順から作る。同じ台詞の音声は何度測っても同じファイルに当たる。
+  // 階層の番号は docs の表に合わせて1始まり (tier 1〜5) にする。
+  // rng はテスト用に差し替えられる (省略時は Math.random)。
+  function pickScoutReaction(tier, rng) {
+    const pool = SCOUT_REACTIONS[tier];
+    if (!pool || pool.length === 0) return null;
+    const random = rng || Math.random;
+    // 壊れた rng が 1 以上を返しても範囲外にならないよう、末尾へ丸める。
+    const index = Math.min(pool.length - 1, Math.floor(random() * pool.length));
+    return {
+      tier, index, label: "scout-react-" + (tier + 1) + "-" + index, text: pool[index],
+    };
   }
 
   // --- 数値の日本語読み (#22) -------------------------------------------------
@@ -254,24 +307,24 @@
     const random = rng || Math.random;
     // 表の合計は 100 だが、手で直して崩れても破綻しないよう合計で正規化する。
     const total = probs.reduce((sum, p) => sum + p, 0);
-    // 1回目の乱数で階層を選ぶ。確率の並びがそのまま階層の番号 (0〜3) になる。
+    // 1回目の乱数で階層を選ぶ。確率の並びがそのまま階層の番号になる。
     const roll = random() * total;
     let acc = 0;
-    let tier = 3;   // 乱数が 1 以上を返す壊れた rng でも範囲外にならないよう計測不能に倒す
+    let tier = TIER_UNMEASURABLE; // 壊れた rng でも範囲外にならないよう計測不能に倒す
     for (let i = 0; i < probs.length; i++) {
       acc += probs[i];
       if (roll < acc) { tier = i; break; }
     }
     // 計測不能は「振り切れ」なので値を持たない (表示と演出は #20)。
-    if (tier === 3) {
-      return { power: null, tier: 3, unmeasurable: true, physique: resolved };
+    if (tier === TIER_UNMEASURABLE) {
+      return { power: null, tier, unmeasurable: true, physique: resolved };
     }
-    // 0〜2 の階層は帯の中を対数で一様に引く。小さい値ほど細かく、大きい値ほど
+    // 値を持つ階層は帯の中を対数で一様に引く。小さい値ほど細かく、大きい値ほど
     // 粗く散るので、桁が上がっても帯のどこかへ均等に収まる。
     const lo = HUMAN_TIER_RANGES[tier][0];
-    // 上端は次の階層の下端と重なる (500 / 1万)。達人の上端 100万も同じ規則で
+    // 上端は次の階層の下端と重なる (500 / 3000 / 8000)。怪物の上端 100万も同じ規則で
     // 1引いて、すべての階層を「上端を含まない」形に揃える。こうしないと 500 や
-    // 1万 が下の階層から出て、tierOfPower が選んだ階層と食い違う。
+    // 3000 が下の階層から出て、tierOfPower が選んだ階層と食い違う。
     const hi = HUMAN_TIER_RANGES[tier][1] - 1;
     const u = random();
     // 対数で一様に引いた値を整数化する。上端の直近は丸めで hi を超え得るので締める。
@@ -289,6 +342,7 @@
     isMeasurable,
     humanClassOf,
     tierOfPower,
+    pickScoutReaction,
     numberToJapanese,
     drawAnimalPower,
     drawHumanPower,
