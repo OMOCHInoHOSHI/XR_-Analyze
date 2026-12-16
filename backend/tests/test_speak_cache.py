@@ -72,6 +72,22 @@ def test_path_for_differs_when_text_differs(cache_dir):
     assert p1 != p2
 
 
+def test_path_for_fixed_text_label_uses_label_only(cache_dir):
+    # 本文が固定の反応の台詞はラベルがそのままファイル名になる
+    # (docs/adr/0039-speak-persistent-cache.md の例外)。
+    path = speak_cache.path_for("scout-react-1-0", "本文A")
+    assert path == cache_dir / "scout-react-1-0.wav"
+    # 本文を直しても同じファイルへ上書きする (事前合成が常に作り直す)。
+    assert speak_cache.path_for("scout-react-1-0", "本文B") == path
+
+
+def test_fixed_text_label_roundtrip(cache_dir):
+    data = make_wav()
+    speak_cache.store("scout-react-1-0", "本文", data)
+    assert (cache_dir / "scout-react-1-0.wav").exists()
+    assert speak_cache.load("scout-react-1-0", "本文") == data
+
+
 # --- store / load 往復 ---
 
 def test_store_then_load_roundtrip(cache_dir):

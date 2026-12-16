@@ -10,6 +10,11 @@
 変わった場合に、本文とずれた古い音声を誤って再生することを防ぐためで、
 本文が変わればハッシュも変わり別ファイル扱いになる。
 
+例外として、本文が固定でラベルがそのまま一意な ID になる台詞
+(測定モードの反応 `scout-react-*`) は「ラベル = ファイル名」で保存する。
+本文を直したときに自動では無効化されないため、事前合成は必ず上書きで
+作り直す (`python3 -m backend.precompute_speak --scout`)。
+
 設計の経緯: docs/adr/0039-speak-persistent-cache.md
 """
 from __future__ import annotations
@@ -34,6 +39,16 @@ def _cache_dir() -> Path | None:
     return Path(raw) if raw else None
 
 
+# 本文が固定で、ラベルがそのまま一意な ID になる台詞。これらは本文ハッシュを
+# 付けず「ラベル = ファイル名」で保存する (測定モードの反応)。
+_FIXED_NAME_PREFIXES = ("scout-react-",)
+
+
+def uses_hashed_name(label: str) -> bool:
+    """ファイル名に本文のハッシュを含めるか。本文が固定の台詞だけ含めない。"""
+    return not label.startswith(_FIXED_NAME_PREFIXES)
+
+
 def path_for(label: str, text: str) -> Path:
     """
     label と本文から保存先パスを決める。
@@ -43,11 +58,14 @@ def path_for(label: str, text: str) -> Path:
     念のため純粋な計算に留めている)。
     """
     safe_label = _UNSAFE_CHARS_RE.sub("_", label)[:_LABEL_MAX_LEN]
+    base = _cache_dir() or Path(".")
+    # 本文が固定の台詞はラベルだけで一意なので、ハッシュを付けない。
+    if not uses_hashed_name(label):
+        return base / f"{safe_label}.wav"
     # 本文は strip してから hash する。保存側(先読み・退避路)は strip 済みの本文を
     # 渡すが、/speak の照合はフロントから来た本文をそのまま渡すため、前後の空白の
     # 有無で別ファイル扱いになってキャッシュを取り逃がすのを防ぐ。
     digest = hashlib.sha1(text.strip().encode("utf-8")).hexdigest()[:10]
-    base = _cache_dir() or Path(".")
     return base / f"{safe_label}-{digest}.wav"
 
 

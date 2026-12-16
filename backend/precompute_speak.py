@@ -16,6 +16,9 @@
      対象を絞る/広げる場合:
        python3 -m backend.precompute_speak --labels labels.txt   # 1行1ラベル
        python3 -m backend.precompute_speak --all                 # explain-json の全件
+     測定モードの反応の台詞 (#23) をまとめて合成する場合:
+       python3 -m backend.precompute_speak --scout
+     (台詞は frontend/power.js の SCOUT_REACTIONS を node で読む)
      既存ファイルも合成し直す場合:
        python3 -m backend.precompute_speak --force
      既定の対象は precompute_explain と同じく、サーバと同じ設定 (MODEL / CLASSES /
@@ -24,6 +27,8 @@
 
 特徴:
   - 既に speak_cache.path_for の場所にファイルがあればスキップ(--force で再合成)。
+    ただし本文が固定の台詞 (scout-react-*) はファイル名がラベルだけで、本文を
+    直しても別名にならないため、常に上書きで作り直す。
   - VOICEVOX に接続できない(tts.TTSUnavailable)場合は即中断する。
   - 各件の所要秒・WAVサイズ・音声長を表示し、最後に合計・平均を出す
     (ディスク容量の見積りに使う)。
@@ -33,6 +38,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import wave
@@ -65,6 +71,41 @@ def _load_labels(path: str) -> list[str]:
         return [line.strip() for line in f if line.strip()]
 
 
+def _scout_targets() -> list[tuple[str, str]]:
+    """測定モードの反応の台詞を (label, text) の一覧にする。
+
+    台詞の出所を1つに保つため、文面は frontend/power.js の SCOUT_REACTIONS を
+    そのまま node で読み出す。ラベルの付け方 (scout-react-{tier}-{index},
+    tier は1始まり) は frontend/power.js の pickScoutReaction と同じ規則で、
+    これを崩すとブラウザ側がキャッシュに当たらなくなる。
+    """
+    path = os.path.join(ROOT, "frontend", "power.js")
+    script = (
+        "const P=require(process.argv[1]);"
+        "process.stdout.write(JSON.stringify(P.SCOUT_REACTIONS));"
+    )
+    try:
+        out = subprocess.run(
+            ["node", "-e", script, path],
+            check=True, capture_output=True, text=True,
+        ).stdout
+    except FileNotFoundError:
+        raise SystemExit(
+            "--scout は台詞の読み出しに node を使います。Node.js を入れてから再実行してください。"
+        )
+    except subprocess.CalledProcessError as e:
+        # 非0終了は構文エラーなど、台詞の読み出し以前の問題。
+        raise SystemExit(f"frontend/power.js の読み出しに失敗しました: {e.stderr.strip()}")
+    reactions = json.loads(out)
+    if not isinstance(reactions, list):
+        raise SystemExit("frontend/power.js の SCOUT_REACTIONS が配列ではありません")
+    return [
+        (f"scout-react-{tier}-{index}", str(text))
+        for tier, pool in enumerate(reactions, start=1)
+        for index, text in enumerate(pool)
+    ]
+
+
 def _wav_duration_sec(data: bytes) -> float:
     with wave.open(BytesIO(data), "rb") as w:
         frames = w.getnframes()
@@ -92,36 +133,47 @@ def main() -> None:
         "--force", action="store_true",
         help="ディスクキャッシュに既にあっても再合成する",
     )
+    parser.add_argument(
+        "--scout", action="store_true",
+        help="測定モードの反応の台詞 (frontend/power.js の SCOUT_REACTIONS) を対象にする",
+    )
     args = parser.parse_args()
 
-    explain_cache = _load_explain_cache(args.explain_json)
-    if args.labels:
-        labels = _load_labels(args.labels)
-    elif args.all:
-        labels = list(explain_cache.keys())
+    if args.scout:
+        targets = _scout_targets()
+        print(f"[precompute_speak] 測定の反応 {len(targets)} 件")
     else:
-        print(f"[precompute_speak] モデル {config.MODEL} の語彙を読み込み中 (VOCAB={config.VOCAB})")
-        labels = vocab.runtime_labels()
+        explain_cache = _load_explain_cache(args.explain_json)
+        if args.labels:
+            labels = _load_labels(args.labels)
+        elif args.all:
+            labels = list(explain_cache.keys())
+        else:
+            print(f"[precompute_speak] モデル {config.MODEL} の語彙を読み込み中 (VOCAB={config.VOCAB})")
+            labels = vocab.runtime_labels()
 
-    targets: list[tuple[str, str]] = []
-    missing: list[str] = []
-    for label in labels:
-        text = explain_cache.get(label)
-        if text is None:
-            missing.append(label)
-            continue
-        targets.append((label, text))
-    if missing:
-        print(f"[precompute_speak] 鑑定文が無いためスキップ: {len(missing)} 件 ({', '.join(missing[:10])}{'...' if len(missing) > 10 else ''})")
+        targets: list[tuple[str, str]] = []
+        missing: list[str] = []
+        for label in labels:
+            text = explain_cache.get(label)
+            if text is None:
+                missing.append(label)
+                continue
+            targets.append((label, text))
+        if missing:
+            print(f"[precompute_speak] 鑑定文が無いためスキップ: {len(missing)} 件 ({', '.join(missing[:10])}{'...' if len(missing) > 10 else ''})")
 
-    print(f"[precompute_speak] 対象 {len(targets)} 件")
+        print(f"[precompute_speak] 対象 {len(targets)} 件")
 
     durations: list[float] = []
     sizes: list[int] = []
     skipped = 0
     for i, (label, text) in enumerate(targets, 1):
         path = speak_cache.path_for(label, text)
-        if path.exists() and not args.force:
+        # 本文が固定の台詞はファイル名に本文が入らない。台詞を直しても古い音声が
+        # 残らないよう、既存でも上書きで作り直す。
+        force = args.force or not speak_cache.uses_hashed_name(label)
+        if path.exists() and not force:
             print(f"  [{i}/{len(targets)}] {label}: 既存のためスキップ ({path.name})")
             skipped += 1
             continue
