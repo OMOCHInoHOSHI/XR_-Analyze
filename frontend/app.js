@@ -1324,9 +1324,19 @@ function stopScoutSpeech() {
   scoutSpeechSeq++;
   const group = scoutSpeech;
   scoutSpeech = null;
-  if (scoutServerSpeaking) {
+  // 用意中 (まだ鳴っていない) の再生も、id を付けて捨てる。scoutServerSpeaking は
+  // 鳴らし始めたときしか立たないため、先読みだけ進んだ状態もここで拾う。
+  const serverId = group && group.serverId;
+  if (scoutServerSpeaking || serverId) {
     scoutServerSpeaking = false;
-    fetch("/speak/stop", { method: "POST" }).catch(() => {});
+    // 付けないと、サーバの処理順が入れ替わったときに前の測定の音声が新しい測定の
+    // 後に鳴る (ADR-0051 と同じ理由)。
+    const body = serverId ? JSON.stringify({ id: serverId }) : "{}";
+    fetch("/speak/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    }).catch(() => {});
   }
   if (!group) return;
   if (group.number) stopScoutSpeechEntry(group.number);

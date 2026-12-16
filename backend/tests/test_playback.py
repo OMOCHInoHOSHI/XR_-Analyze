@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import threading
 import time
 import wave
 from io import BytesIO
@@ -194,3 +195,86 @@ def test_join_wavs_raises_when_nothing_to_join():
         playback.join_wavs([b"broken"])
     with pytest.raises(ValueError):
         playback.join_wavs([])
+
+
+# --- 測定の読み上げを止めたとき (古い音声が次の測定の後に鳴らない) -------------
+
+
+def _wait_scout_job(job_id: str, timeout: float = 5.0) -> dict:
+    job = server._scout_speech_jobs[job_id]
+    assert job["done"].wait(timeout=timeout)
+    return job
+
+
+def test_scout_stop_cancels_a_prepared_readout(fake_player, monkeypatch):
+    monkeypatch.setattr(server, "_speech_audio", lambda req: make_wav(0.05))
+    client = TestClient(server.app)
+    assert client.post("/speak/scout/prepare", json={
+        "id": "job-cancel",
+        "items": [{"label": "scout-react-1-1", "text": "フン...雑魚め..."}],
+    }).status_code == 200
+    _wait_scout_job("job-cancel")
+
+    # 次の測定に移った。まだ鳴らしていないので、鳴っている音には触らない。
+    client.post("/speak/stop", json={"id": "job-cancel"})
+    assert fake_player.stopped == []
+
+    # 遅れて届いた再生は捨てる。ここで begin すると次の測定の音まで止めてしまう。
+    assert client.post("/speak/scout/play", json={"id": "job-cancel"}).json() == {
+        "played": False,
+    }
+    assert fake_player.started == []
+
+
+def test_scout_play_of_unknown_job_is_not_played(fake_player):
+    r = TestClient(server.app).post("/speak/scout/play", json={"id": "job-missing"})
+    assert r.json() == {"played": False}
+    assert fake_player.started == []
+    assert fake_player.stopped == []
+
+
+def test_scout_stop_while_play_waits_for_synthesis(fake_player, monkeypatch):
+    """合成待ちの再生は、止められたら鳴らさない (番号が古くなる)。"""
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow(req):
+        started.set()
+        assert release.wait(timeout=5)
+        return make_wav(0.05)
+
+    monkeypatch.setattr(server, "_speech_audio", slow)
+    client = TestClient(server.app)
+    client.post("/speak/scout/prepare", json={
+        "id": "job-wait",
+        "items": [{"label": "scout-react-1-1", "text": "フン...雑魚め..."}],
+    })
+    assert started.wait(timeout=5)
+
+    result = {}
+    t = threading.Thread(target=lambda: result.update(
+        client.post("/speak/scout/play", json={"id": "job-wait"}).json()
+    ))
+    t.start()
+    # play がジョブを取り出して番号を取り終えるまで待ってから止める。
+    deadline = time.time() + 5
+    while "job-wait" in server._scout_speech_jobs and time.time() < deadline:
+        time.sleep(0.01)
+    client.post("/speak/stop", json={"id": "job-wait"})
+    release.set()
+    t.join(timeout=5)
+
+    assert result == {"played": False}
+    assert fake_player.started == []
+
+
+def test_scout_prepare_skips_synthesis_when_canceled(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        server, "_speech_audio",
+        lambda req: calls.append(req.label) or make_wav(0.05),
+    )
+    job = {"done": threading.Event(), "wav": None, "canceled": True}
+    server._prepare_scout_speech(job, [server.ScoutSpeechItem(label="a", text="x")])
+    assert calls == []
+    assert job["done"].is_set()

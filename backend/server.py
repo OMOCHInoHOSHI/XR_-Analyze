@@ -635,7 +635,8 @@ class ScoutSpeechPlay(BaseModel):
     id: str
 
 
-# 用意中・用意済みの測定読み上げ。id -> {"done": Event, "wav": bytes | None}。古いものから捨てる。
+# 用意中・用意済みの測定読み上げ。id -> {"done": Event, "wav": bytes | None,
+# "canceled": bool}。古いものから捨てる。
 _scout_speech_jobs: "OrderedDict[str, dict]" = OrderedDict()
 _scout_speech_lock = threading.Lock()
 _SCOUT_SPEECH_KEEP = 4
@@ -646,6 +647,9 @@ def _prepare_scout_speech(job: dict, items: list[ScoutSpeechItem]) -> None:
     try:
         parts = []
         for it in items:
+            # 止められた (次の対象へ移った) ら、残りの合成は捨てる。
+            if job["canceled"]:
+                return
             try:
                 parts.append(_speech_audio(SpeakRequest(label=it.label, text=it.text, store=it.store)))
             except HTTPException:
@@ -669,7 +673,7 @@ def speak_scout_prepare(req: ScoutSpeechPrepare, request: Request):
         raise HTTPException(status_code=501, detail="この環境ではサーバで鳴らせません")
     if not req.items:
         raise HTTPException(status_code=400, detail="読み上げる文がありません")
-    job = {"done": threading.Event(), "wav": None}
+    job = {"done": threading.Event(), "wav": None, "canceled": False}
     with _scout_speech_lock:
         _scout_speech_jobs[req.id] = job
         while len(_scout_speech_jobs) > _SCOUT_SPEECH_KEEP:
@@ -686,12 +690,15 @@ def speak_scout_play(req: ScoutSpeechPlay, request: Request):
         raise HTTPException(status_code=501, detail="この環境ではサーバで鳴らせません")
     with _scout_speech_lock:
         job = _scout_speech_jobs.pop(req.id, None)
-    if job is None:
-        return {"played": False}
-    token = _player.begin()
+        # 止められた古い再生は、後から届いても鳴らさない。begin() も同じロックの中で
+        # 取る。直後の /speak/stop と処理の順番が入れ替わっても、古い音声が新しい
+        # 測定の後に鳴らないようにするため。
+        if job is None or job["canceled"]:
+            return {"played": False}
+        token = _player.begin()
     job["done"].wait(timeout=config.TTS_TIMEOUT_SEC * 2)
     wav = job["wav"]
-    if wav is None:
+    if wav is None or job["canceled"]:
         return {"played": False}
     try:
         played = _player.play(wav, token)
@@ -700,11 +707,28 @@ def speak_scout_play(req: ScoutSpeechPlay, request: Request):
     return {"played": played}
 
 
+class ScoutSpeechStop(BaseModel):
+    """止める測定読み上げの id。省略すると、鳴っている音を止めるだけ。"""
+
+    id: str | None = None
+
+
 @app.post("/speak/stop")
-def speak_stop(request: Request):
-    """サーバで鳴らしている読み上げを止める (用意中のものも鳴らさない)。"""
+def speak_stop(request: Request, req: ScoutSpeechStop | None = None):
+    """
+    サーバで鳴らしている読み上げを止める (用意中のものも鳴らさない)。
+
+    id が付いていれば、その測定の読み上げだけを捨てる。用意中 (まだ鳴っていない)
+    ものは _player に触らずに捨てるので、次の測定の音を巻き込まない。
+    鳴り始めていれば用意中の一覧には無いため、_player を止めて音を切る。
+    """
     _require_loopback(request, "この PC からだけ止められます")
-    _player.stop()
+    with _scout_speech_lock:
+        job = _scout_speech_jobs.get(req.id) if req is not None and req.id else None
+        if job is not None:
+            job["canceled"] = True
+        else:
+            _player.stop()
     return {"status": "ok"}
 
 
