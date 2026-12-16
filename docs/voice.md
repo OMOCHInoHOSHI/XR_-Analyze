@@ -102,8 +102,18 @@ macOS 同梱の `say` コマンドで読み上げることもできます(`TTS_V
 MODEL=yoloe-11l-seg-pf.pt python3 -m backend.precompute_speak   # 設定中のモデルが出す全ラベル
 python3 -m backend.precompute_speak --labels labels.txt          # 対象ラベルを指定(1行1ラベル)
 python3 -m backend.precompute_speak --all                        # explain_cache.json の全件
+python3 -m backend.precompute_speak --scout                      # 測定モードの反応の台詞
 python3 -m backend.precompute_speak --force                      # 既存のキャッシュも作り直す
 ```
+
+`--scout` は `frontend/power.js` の `SCOUT_REACTIONS` を node で読み、階層ごとの
+台詞をすべて合成します。台詞を増やしたときも、本文を直したときも、このコマンドが
+既存ファイルを上書きで作り直します (`scout-react-*` はファイル名に本文が入らない
+ため)。反映にはサーバの再起動が必要です。
+
+実際に使っている15件は、階層ごとの抑揚を変えて音量を揃える
+`tools/gen_scout_voices.py` で生成しています。`--scout` は抑揚を付けない予備の
+経路で、同じ15ファイルを上書きする点に注意してください。
 
 対象の既定は `precompute_explain` と同じ「設定中のモデルが実際に出すラベル」です。
 
