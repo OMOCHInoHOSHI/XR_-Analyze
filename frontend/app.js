@@ -1393,7 +1393,8 @@ function scoutSpeechItems(reading) {
     });
   }
   // 反応は階層ごとの台詞から1つ選ぶ。文面が固定なのでキャッシュに載せる。
-  const reaction = PowerLevel.pickScoutReaction(reading.tier);
+  // 「たったの5か」のように値に条件のある台詞があるため、実測値も渡す。
+  const reaction = PowerLevel.pickScoutReaction(reading.tier, reading.power);
   if (reaction) {
     items.push({
       slot: "reaction", label: reaction.label, text: reaction.text, store: true,

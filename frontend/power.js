@@ -110,48 +110,56 @@
     elephant: 1500,
   });
 
-  // 階層の表示名。添字が tierOfPower の戻り値と対応する。
-  // 並びは低い順で、最後の「計測不能」だけが値を持たない振り切れ。
-  const TIER_NAMES = Object.freeze(["一般人", "手練れ", "達人", "怪物", "計測不能"]);
-  // 振り切れの添字。確率表の最後の列と、値を持たない判定がここを指す。
-  const TIER_UNMEASURABLE = TIER_NAMES.length - 1;
+  // 階層の表示名。添字がそのまま階層の番号 (1〜5) になるよう 0 は空けてある。
+  // 並びは低い順で、5 の「計測不能」だけが値を持たない振り切れ。
+  const TIER_NAMES = Object.freeze([null, "一般人", "手練れ", "達人", "怪物", "計測不能"]);
+  // 振り切れの階層番号。確率表の最後の列と、値を持たない判定がここを指す。
+  const TIER_UNMEASURABLE = 5;
 
-  // 階層ごとの反応の台詞 (#23)。添字が tierOfPower の戻り値と対応し、
+  // 階層ごとの反応の台詞 (#23)。添字が階層の番号 (1〜5) そのもので、
   // 各階層の中から測定のたびに1文を選ぶ。文面が固定なので読み上げ音声は
   // 永続キャッシュに載せてよい (理由: docs/adr/0052-power-level-scouter-mode.md)。
   // 文の前後の間は「……」や読点を本文に含め、そのまま VOICEVOX へ渡す。
   // 台詞中の数値は読みを固定するため漢数字で書く。一般人枠の「たったの5か」だけは
   // 原文どおり算用数字のまま (VOICEVOX が「ご」と読むことを確認済み)。
+  // onlyPower / onlyRange は「その値・範囲のときだけ言う」条件。違う値に言うと
+  // 嘘になる台詞に付け、条件に合うときはその台詞だけを選ぶ。
+  // minPower は「その値以上のときだけ候補にする」条件で、他の台詞との抽選に残る。
   const SCOUT_REACTIONS = Object.freeze([
-    // 0 一般人 (5〜499)
+    // 0 は使わない (階層は 1 始まり)。
+    null,
+    // 1 一般人 (5〜499)
     Object.freeze([
-      "戦闘力… たったの5か… ゴミめ…",
-      "フン...雑魚め...",
-      "……取るに足らんな",
+      // 「たったの5か」は実測値がちょうど5のときだけ使う。200 に対して言うと嘘になる。
+      Object.freeze({ text: "戦闘力… たったの5か… ゴミめ…", onlyPower: 5 }),
+      Object.freeze({ text: "フン...雑魚め..." }),
+      Object.freeze({ text: "……取るに足らんな" }),
     ]),
-    // 1 手練れ (500〜2999)
+    // 2 手練れ (500〜2999)
     Object.freeze([
-      "そこそこやるようだな",
-      "ほう？なかなかやるな",
-      "地球人にしては一丁前だな",
+      Object.freeze({ text: "そこそこやるようだな" }),
+      Object.freeze({ text: "ほう？なかなかやるな" }),
+      Object.freeze({ text: "地球人にしては一丁前だな" }),
     ]),
-    // 2 達人 (3000〜7999)
+    // 3 達人 (3000〜7999)
     Object.freeze([
-      "バカなっ！！！ 戦闘力があがっていく！！！",
-      "こいつにこの数値はありえない！故障に違いない！！",
-      "な、なんだこの数値は……!?",
-      "……戦闘力五千以上だ...！",
+      Object.freeze({ text: "バカなっ！！！ 戦闘力があがっていく！！！" }),
+      Object.freeze({ text: "こいつにこの数値はありえない！故障に違いない！！" }),
+      Object.freeze({ text: "な、なんだこの数値は……!?" }),
+      // 「五千以上」は 5000 未満では嘘になる。達人のうち 5000〜7999 はこの1文だけ。
+      Object.freeze({ text: "……戦闘力五千以上だ...！", onlyRange: Object.freeze([5000, 7999]) }),
     ]),
-    // 3 怪物 (8000〜)
+    // 4 怪物 (8000〜)
     Object.freeze([
-      "は、八千以上……！？ そりゃあマチガイだぜ、故障だ！！",
-      "なに！？ 九千…一万……",
-      "き、貴様……どうやってこんな力を手にいれた！",
-      "き…きさま…どうしてそんなに戦闘力が変化できるんだ…！？",
+      Object.freeze({ text: "は、八千以上……！？ そりゃあマチガイだぜ、故障だ！！" }),
+      // 「九千…一万」は 9000 未満では嘘になる。候補から外すだけで、抽選には残す。
+      Object.freeze({ text: "なに！？ 九千…一万……", minPower: 9000 }),
+      Object.freeze({ text: "き、貴様……どうやってこんな力を手にいれた！" }),
+      Object.freeze({ text: "き…きさま…どうしてそんなに戦闘力が変化できるんだ…！？" }),
     ]),
-    // 4 計測不能 (振り切れ)
+    // 5 計測不能 (振り切れ)
     Object.freeze([
-      "……計測不能だと?",
+      Object.freeze({ text: "……計測不能だと?" }),
     ]),
   ]);
 
@@ -173,7 +181,7 @@
   const TIER_MASTER = 3000;
   const TIER_MONSTER = 8000;
 
-  // 体格の分類ごとの階層の確率 (%)。並びは
+  // 体格の分類ごとの階層の確率 (%)。並びは階層1〜5の順で
   // [一般人, 手練れ, 達人, 怪物, 計測不能]。
   // 段階1で使うのは baby / child / normal だけで、残り3つは画像での体格判定 (#24) が
   // 小柄・筋肉質・巨漢を返せるようになったときのために先に用意しておく。
@@ -215,24 +223,55 @@
   }
 
   function tierOfPower(value) {
-    if (value >= TIER_MONSTER) return 3;
-    if (value >= TIER_MASTER) return 2;
-    if (value >= TIER_TRAINED) return 1;
-    return 0;
+    if (value >= TIER_MONSTER) return 4;   // 怪物
+    if (value >= TIER_MASTER) return 3;    // 達人
+    if (value >= TIER_TRAINED) return 2;   // 手練れ
+    return 1;                              // 一般人
   }
 
   // 階層に合う反応を1つ選ぶ。label は永続キャッシュのキーで、階層と
   // 階層内の並び順から作る。同じ台詞の音声は何度測っても同じファイルに当たる。
-  // 階層の番号は docs の表に合わせて1始まり (tier 1〜5) にする。
+  // 階層の番号は docs の表に合わせて1始まり (1〜5) にする。
+  // power は実際の測定値。onlyPower / onlyRange に合う台詞があればそれだけを選び、
+  // 無ければ条件なしの台詞と minPower を満たす台詞から選ぶ。
   // rng はテスト用に差し替えられる (省略時は Math.random)。
-  function pickScoutReaction(tier, rng) {
+  function pickScoutReaction(tier, power, rng) {
     const pool = SCOUT_REACTIONS[tier];
     if (!pool || pool.length === 0) return null;
     const random = rng || Math.random;
+    // 1. その値・範囲のときだけ言う台詞があれば、それだけから選ぶ。
+    //    (5 の「たったの5か」、5000〜7999 の「五千以上」)
+    const candidates = [];
+    for (let i = 0; i < pool.length; i++) {
+      const item = pool[i];
+      if (item.onlyPower !== undefined && power === item.onlyPower) candidates.push(i);
+      else if (item.onlyRange !== undefined
+        && power >= item.onlyRange[0] && power <= item.onlyRange[1]) candidates.push(i);
+    }
+    // 2. 専用の台詞が無ければ、条件なしの台詞と、値を満たす台詞から選ぶ。
+    if (candidates.length === 0) {
+      for (let i = 0; i < pool.length; i++) {
+        const item = pool[i];
+        if (item.onlyPower !== undefined || item.onlyRange !== undefined) continue;
+        if (item.minPower !== undefined && power < item.minPower) continue;
+        candidates.push(i);
+      }
+    }
+    // 3. 条件の書き間違いで候補が空になっても無音にしない。
+    if (candidates.length === 0) {
+      for (let i = 0; i < pool.length; i++) {
+        if (pool[i].onlyPower === undefined && pool[i].onlyRange === undefined) candidates.push(i);
+      }
+    }
+    if (candidates.length === 0) {
+      for (let i = 0; i < pool.length; i++) candidates.push(i);
+    }
     // 壊れた rng が 1 以上を返しても範囲外にならないよう、末尾へ丸める。
-    const index = Math.min(pool.length - 1, Math.floor(random() * pool.length));
+    const index = candidates[
+      Math.min(candidates.length - 1, Math.floor(random() * candidates.length))
+    ];
     return {
-      tier, index, label: "scout-react-" + (tier + 1) + "-" + index, text: pool[index],
+      tier, index, label: "scout-react-" + tier + "-" + index, text: pool[index].text,
     };
   }
 
@@ -307,13 +346,13 @@
     const random = rng || Math.random;
     // 表の合計は 100 だが、手で直して崩れても破綻しないよう合計で正規化する。
     const total = probs.reduce((sum, p) => sum + p, 0);
-    // 1回目の乱数で階層を選ぶ。確率の並びがそのまま階層の番号になる。
+    // 1回目の乱数で階層を選ぶ。確率の並びの i 番目が階層 i+1 になる。
     const roll = random() * total;
     let acc = 0;
     let tier = TIER_UNMEASURABLE; // 壊れた rng でも範囲外にならないよう計測不能に倒す
     for (let i = 0; i < probs.length; i++) {
       acc += probs[i];
-      if (roll < acc) { tier = i; break; }
+      if (roll < acc) { tier = i + 1; break; }
     }
     // 計測不能は「振り切れ」なので値を持たない (表示と演出は #20)。
     if (tier === TIER_UNMEASURABLE) {
@@ -321,15 +360,18 @@
     }
     // 値を持つ階層は帯の中を対数で一様に引く。小さい値ほど細かく、大きい値ほど
     // 粗く散るので、桁が上がっても帯のどこかへ均等に収まる。
-    const lo = HUMAN_TIER_RANGES[tier][0];
+    const lo = HUMAN_TIER_RANGES[tier - 1][0];
     // 上端は次の階層の下端と重なる (500 / 3000 / 8000)。怪物の上端 100万も同じ規則で
     // 1引いて、すべての階層を「上端を含まない」形に揃える。こうしないと 500 や
     // 3000 が下の階層から出て、tierOfPower が選んだ階層と食い違う。
-    const hi = HUMAN_TIER_RANGES[tier][1] - 1;
+    const hi = HUMAN_TIER_RANGES[tier - 1][1] - 1;
     const u = random();
     // 対数で一様に引いた値を整数化する。上端の直近は丸めで hi を超え得るので締める。
-    const power = Math.min(hi, Math.max(lo,
+    const drawn = Math.min(hi, Math.max(lo,
       Math.round(Math.exp(Math.log(lo) + u * (Math.log(hi) - Math.log(lo))))));
+    // 1〜10 は 5 に寄せる。最弱の「たったの5か」を出やすくするための演出で、
+    // 人の帯は 5 から始まるため実際に変わるのは 6〜10。
+    const power = drawn <= 10 ? 5 : drawn;
     return { power, tier, unmeasurable: false, physique: resolved };
   }
 

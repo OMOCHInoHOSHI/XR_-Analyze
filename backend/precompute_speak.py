@@ -99,11 +99,18 @@ def _scout_targets() -> list[tuple[str, str]]:
     reactions = json.loads(out)
     if not isinstance(reactions, list):
         raise SystemExit("frontend/power.js の SCOUT_REACTIONS が配列ではありません")
-    return [
-        (f"scout-react-{tier}-{index}", str(text))
-        for tier, pool in enumerate(reactions, start=1)
-        for index, text in enumerate(pool)
-    ]
+    # 添字が階層の番号 (1始まり) そのもの。0 番目は空けてあるので飛ばす。
+    targets: list[tuple[str, str]] = []
+    for tier, pool in enumerate(reactions):
+        if not isinstance(pool, list):
+            continue
+        for index, item in enumerate(pool):
+            if not isinstance(item, dict) or "text" not in item:
+                raise SystemExit(
+                    f"frontend/power.js の SCOUT_REACTIONS[{tier}][{index}] に text がありません"
+                )
+            targets.append((f"scout-react-{tier}-{index}", str(item["text"])))
+    return targets
 
 
 def _wav_duration_sec(data: bytes) -> float:
