@@ -741,7 +741,9 @@ def _speech_audio(req: SpeakRequest) -> bytes:
                 data = tts.synthesize(text)
         except tts.TTSUnavailable as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
-        return Response(content=data, media_type="audio/wav")
+        # 呼び出し側 (/speak, /speak/scout/prepare) は WAV のバイト列を期待する。
+        # ここで Response を返すと /speak が二重に包んで 500 になる。
+        return data
 
     with _speak_lock:
         cached = _speak_cache.get(req.label)
