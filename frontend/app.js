@@ -3,7 +3,7 @@
 //              数字で即確定 / ←↑↓→ で選び Enter で確定。調整モード中も効く
 //   ←↑↓→    : 単体鑑定と戦闘力測定で対象を選び替える(その向きにある最も近い検出へ)
 //              戦闘力測定の候補は人と動物だけで、それ以外は枠も出ない
-//   Enter    : 選んでいる対象を固定 / 固定を解除 (単体鑑定は説明も開き、測定は値を保持)
+//   Enter    : 選んでいる対象を固定 / 固定を解除 (単体鑑定は説明も開く。戦闘力測定は固定してから測る)
 //   Esc      : 選択・固定を解除して照準ベースに戻す
 //   説明ウィンドウ表示中: Enter/Esc でウィンドウを閉じる (それ以外のキーは無効)
 //   c        : 調整モードの出入り(ズーム・切り抜き位置・保存はこの中だけ)
@@ -88,8 +88,8 @@ applyUiScale(uiScale);
 // --- モード -----------------------------------------------------------------
 // 単体鑑定: 常に1件だけ枠を出す。矢印で対象を選び替え、Enter で固定する。
 // 広域鑑定: 信頼度の高い順に最大10件を出す(既定。従来の挙動に近い)。
-// 戦闘力測定: 単体鑑定と同じ操作で、人と動物だけを対象にする。値の抽選・表示・
-//             音は後続の issue で足す (理由: docs/adr/0052-power-level-scouter-mode.md)。
+// 戦闘力測定: 単体鑑定と同じ操作で、人と動物だけを対象にする。照準・矢印は対象の
+//             選択だけで、Enter で固定してから値を測る (理由: docs/adr/0052-power-level-scouter-mode.md)。
 const MODE_SINGLE = "single";
 const MODE_MULTI = "multi";
 const MULTI_MAX = 10;
@@ -483,15 +483,14 @@ function setMode(next) {
   clearSel();
   currentTarget = null;
   // 前のモードで引いた値も残さない。表示と音は次の WS フレームを待たず、
-  // モードが変わった時点で即座に止める (#19)。解除による抑制も持ち越さない。
+  // モードが変わった時点で即座に止める (#19)。
   stopScoutCountUp();
   scoutReading = null;
-  scoutDismissed = false;
   toast(
     next === MODE_MULTI
       ? `${MODE_LABEL[next]} ── 最大${MULTI_MAX}件`
       : next === MODE_SCOUT
-      ? `${MODE_LABEL[next]} ── 人と動物だけ  ←↑↓→で対象を選択  Enterで固定`
+      ? `${MODE_LABEL[next]} ── 人と動物だけ  ←↑↓→で対象を選択  Enterで固定して測定`
       : `${MODE_LABEL[next]} ── ←↑↓→で対象を選択  Enterで固定`
   );
 }
@@ -649,7 +648,9 @@ function setCalibMode(on) {
   if (on) {
     stopScoutCountUp();
     scoutReading = null;
-    scoutDismissed = false;
+    // 測定は Enter で固定してから測り直す。調整から戻った描画で自動的に
+    // 測定が始まらないよう、測定モードの選択・固定は調整へ入るときに外す。
+    if (mode === MODE_SCOUT) clearSel();
   }
   calibMode = on;
   toast(
@@ -720,6 +721,9 @@ function navigate(key) {
     toast("その向きに対象がありません");
     return;
   }
+  // 測定モードでは選び直した時点で前の測定を終える。新しい対象は選んだだけで、
+  // 測るのは Enter で固定してから (lockOn)。
+  if (mode === MODE_SCOUT) clearScoutReading();
   sel = { ...next };
   selLocked = false;
   selLostAt = 0;
@@ -733,9 +737,8 @@ function toggleLock() {
     return;
   }
   if (sel && selLocked) {
-    // 解除は「もう測らない」意思表示。照準が同じ対象を捉え続けていても
-    // 再表示しないよう抑制してから、選択を外して描き直す (#19)。
-    dismissScoutReading();
+    // 解除は「もう測らない」意思表示。測定中の値と音も止めてから選択を外す (#19)。
+    if (mode === MODE_SCOUT) clearScoutReading();
     clearSel();
     toast(`${lockWord()}の固定を解除`);
     return;
@@ -744,7 +747,8 @@ function toggleLock() {
   lockOn(sel || currentTarget);
 }
 
-// 対象を固定して説明ウィンドウを開く。Enter と音声の「鑑定」で共有する。
+// 対象を固定する。単体鑑定は説明ウィンドウを開き、戦闘力測定は固定した対象を測る。
+// Enter と音声の「鑑定」で共有する。
 function lockOn(target) {
   if (!target) {
     toast("固定する対象がありません");
@@ -754,20 +758,20 @@ function lockOn(target) {
   selLocked = true;
   selLostAt = 0;
   clearTimeout(selGraceTimer);
-  // 解除で隠している同じ対象を固定し直したときは、値なしの固定状態にしない。
-  // 新しい値を引いてカウントアップをやり直す (測り直す操作として扱う)。
-  if (mode === MODE_SCOUT && scoutDismissed) {
-    scoutDismissed = false;
+  // 測定は「固定して測る」。照準や矢印で選んでいるだけでは値も音も出さない。
+  if (mode === MODE_SCOUT) {
     const next = drawScoutReading(target);
+    scoutReading = next;
     if (next) {
-      scoutReading = next;
+      next.lost = false;
       startScoutCountUp(next);
+    } else {
+      clearScoutReading();
     }
   }
   toast(`${lockWord()}を固定 ── ${target.label_ja || target.label}`);
-  // 固定した瞬間に説明ウィンドウを出す。解除のときは出さない
-  // (理由: docs/adr/0024-llm-object-explanation.md)。戦闘力測定は値と対象を
-  // 保持するだけのモードなので、LLM の鑑定文は開かない
+  // 固定した瞬間に説明ウィンドウを出す。戦闘力測定は値と対象を保持するだけの
+  // モードなので、LLM の鑑定文は開かない
   // (理由: docs/adr/0052-power-level-scouter-mode.md)。
   if (mode !== MODE_SCOUT) openExplain(target);
 }
@@ -779,8 +783,7 @@ function lockOn(target) {
 function onEscape() {
   if (sel) {
     const wasLocked = selLocked;
-    // 固定解除と同じく、照準が同じ対象を捉えていても再表示しない (#19)。
-    dismissScoutReading();
+    if (mode === MODE_SCOUT) clearScoutReading();
     clearSel();
     toast(wasLocked ? `${lockWord()}の固定を解除` : "選択を解除 ── 照準に戻ります");
   }
@@ -792,6 +795,12 @@ document.addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   // 「終了」の後はサーバが止まっているので、何も受け付けない。
   if (ended) return;
+  // Enter の長押し (自動リピート) は無視する。固定と解除が連続で切り替わって
+  // 測定や読み上げが何度もやり直しになるのを防ぐ。押し直せば1回効く。
+  if (e.repeat && e.key === "Enter") {
+    e.preventDefault();
+    return;
+  }
 
   // 円盤が開いている間は、すべてのキーを盤の操作として扱う。
   if (wheelOpen) {
@@ -1074,13 +1083,11 @@ function visibleBoxes(dets, r) {
 }
 
 // --- 戦闘力の抽選と表示 (#18 / #19) -----------------------------------------
-// 狙っている対象に値が付いたら1回だけ引き、同じ対象を追従している間は同じ値を保つ
+// 固定した対象に値が付いたら1回だけ引き、同じ対象を追従している間は同じ値を保つ
 // (理由: docs/adr/0052-power-level-scouter-mode.md)。値を引くのは #18、カウント
 // アップ・電子音・位置決めは #19 の担当。
+// 測定値は固定中だけ持つ。照準や矢印で選んでいるだけでは null のまま。
 let scoutReading = null;   // { label, box, power, tier, unmeasurable, physique, lost, settled }
-// 明示的な解除 (Esc / 固定解除) の後、照準が同じ対象を捉え続けている間は
-// 読み取り値を再表示しないための抑制 (#19)。見失い (lost) では立てない。
-let scoutDismissed = false;
 
 // カウントアップは約1.5秒で 0 から測定値まで駆け上がる。計測不能は値を持たない
 // ため、上限 (SCOUT_MAX) まで駆け上がってから「計測不能」へ切り替える (#20)。
@@ -1648,12 +1655,10 @@ function onScoutOverflow(reading) {
 }
 
 // --- カウントアップと表示のライフサイクル ------------------------------------
-// 明示的な解除。測定モードのときだけ、同じ対象を照準が捉え続けていても
-// 再表示しないよう抑制する。値そのものは同じ対象の判定に使うため残す。
-function dismissScoutReading() {
-  if (mode !== MODE_SCOUT) return;
-  scoutDismissed = true;
+// 測定の値・表示・音をすべて捨てる。固定の解除・選択の切り替え・見失いで使う。
+function clearScoutReading() {
   stopScoutCountUp();
+  scoutReading = null;
 }
 
 // 表示と音を止める。値 (scoutReading) は呼び出し側が決める。
@@ -1733,7 +1738,7 @@ function finishScoutCountUp(a) {
   playScoutSpeech();
 }
 
-// 新しい対象の値を 0 から駆け上げる。前の表示・rAF・音は最初にすべて止める。
+// 固定した対象の値を 0 から駆け上げる。前の表示・rAF・音は最初にすべて止める。
 function startScoutCountUp(reading) {
   stopScoutCountUp();
   // カウントアップの間に合成を終わらせる狙いで、先に音声を取りに行く。
@@ -1742,8 +1747,6 @@ function startScoutCountUp(reading) {
   prefetchScoutSpeech(reading);
   reading.settled = false;
   reading.lost = false;
-  // 表示を始める以上、解除による抑制は解けている。
-  scoutDismissed = false;
   const duration = reading.physique !== null ? SCOUT_VISION_MS : SCOUT_COUNT_MS;
   const to = reading.unmeasurable ? SCOUT_MAX : reading.power;
   scoutAnim = {
@@ -1763,26 +1766,22 @@ function startScoutCountUp(reading) {
   if (reading.physique !== null && !reading.visionDone) requestScoutPhysique(reading);
 }
 
-// target は visibleBoxes が返した「今表示している1件」。null なら値も落とす。
+// target は visibleBoxes が返した「今表示している1件」。
+// 測るのは Enter で固定した対象だけで、照準で狙っただけ・矢印で選んだだけでは
+// 値も音も出さない (固定時の抽選と開始は lockOn が行う)。
 // 見失い中は表示と音だけ止め、猶予内に戻ったら最終値を出し直す
 // (理由: docs/adr/0028-readout-holds-the-target.md)。
 function updateScoutReading(target) {
-  if (!target) {
-    // 照準が対象から外れた。値も捨て、解除による抑制も解く。
-    stopScoutCountUp();
-    scoutReading = null;
-    scoutDismissed = false;
+  if (mode !== MODE_SCOUT) return;
+  // 固定していない (照準・選択中)。前の測定が残っていれば止めて値も捨てる。
+  if (!(sel && selLocked)) {
+    if (scoutReading || scoutAnim || scoutSpeech) clearScoutReading();
     return;
   }
-  if (scoutDismissed) {
-    if (scoutReading && isSameScoutTarget(scoutReading, target)) {
-      // 解除後も同じ対象を照準が捉えている。値は保つが表示はしない。
-      scoutReading.box = scoutBoxOf(target);
-      stopScoutCountUp();
-      return;
-    }
-    // 別の対象に変わったら抑制を解き、次の狙いから通常どおり引き直す。
-    scoutDismissed = false;
+  if (!target) {
+    // 固定中の対象が描画から消えた (通常は visibleBoxes の猶予切れで clearSel 済み)。
+    if (scoutReading) clearScoutReading();
+    return;
   }
   if (target._state === "lost") {
     // 値は保つが、戻るまで画面には出さない。途中で見失っても、戻ったときは
@@ -1814,8 +1813,8 @@ function updateScoutReading(target) {
     }
     return;
   }
-  // 別の対象へ狙い直したら引き直し、頭からカウントアップする
-  // (同一人物の識別はできないため)。
+  // 固定中の対象に値が無い場合の保険 (通常は lockOn が固定時に引いて開始している)。
+  // 別の対象へ変わっていたら引き直し、頭からカウントアップする。
   const next = drawScoutReading(target);
   scoutReading = next;
   if (!next) {
@@ -1853,8 +1852,8 @@ function render(payload) {
   lastPayload = payload;
   const r = viewRect();
   const boxes = visibleBoxes(payload.detections, r);
-  // 戦闘力測定のときだけ、狙っている対象の値を1回引く。追従中は updateScoutReading が
-  // 前回の値を持ち越す。他のモードでは値を持たない
+  // 戦闘力測定では、固定中の対象だけを測る (照準・選択中は値を持たない)。
+  // 追従中は updateScoutReading が前回の値を持ち越す。他のモードでは値を持たない
   // (理由: docs/adr/0052-power-level-scouter-mode.md)。調整中も mode は scout の
   // ままなので、ここで止めて測定の表示と音を再開させない (#19)。
   updateScoutReading(mode === MODE_SCOUT && !calibMode ? boxes[0] || null : null);
@@ -1887,7 +1886,7 @@ function render(payload) {
   // 状態は「今どう見ているか」を1語で出す (理由: docs/adr/0010-client-side-display-policy.md)
   pState.textContent = calibMode ? "調整中"
     : mode === MODE_MULTI ? "広域走査"
-    : !sel ? (mode === MODE_SCOUT ? "測定中" : "走査中")
+    : !sel ? "走査中"
     : selLostAt ? "見失い"
     : selLocked ? "固定" : "選択中";
   pModeName.textContent = MODE_LABEL[mode];
@@ -1916,7 +1915,7 @@ function render(payload) {
   const hint = calibMode
     ? ` | 調整中: ←↑↓→:位置  +/-:ズーム  f/v:文字サイズ  0:リセット  s:保存  m:モード  c/Esc:終了`
     : canSelectTarget()
-    ? ` | m:モード  ←↑↓→:対象選択  Enter:固定  Esc:解除  c:調整  'd':映像`
+    ? ` | m:モード  ←↑↓→:対象選択  Enter:${mode === MODE_SCOUT ? "固定して測定" : "固定"}  Esc:解除  c:調整  'd':映像`
     : ` | m:モード  c:調整  'd':映像`;
   // 表示は絞っても objects は検出総数を出す(絞り込みで見えていない数が分かる)。
   hud.textContent =

@@ -117,7 +117,7 @@ def test_afplay_can_be_stopped_and_cleans_up():
 def fake_player(monkeypatch):
     be = FakeBackend()
     monkeypatch.setattr(server, "_player", playback.Player(be))
-    monkeypatch.setattr(server, "_speech_audio", lambda req: b"wav:" + req.label.encode())
+    monkeypatch.setattr(server, "_speech_audio", lambda req, canceled=None: b"wav:" + req.label.encode())
     return be
 
 
@@ -164,7 +164,7 @@ def test_speak_play_is_501_where_it_cannot_play(monkeypatch):
 
 def test_speak_play_is_501_when_the_player_fails_to_start(monkeypatch):
     monkeypatch.setattr(server, "_player", playback.Player(FakeBackend(fail=OSError("no afplay"))))
-    monkeypatch.setattr(server, "_speech_audio", lambda req: b"wav")
+    monkeypatch.setattr(server, "_speech_audio", lambda req, canceled=None: b"wav")
     r = TestClient(server.app).post("/speak/play", json=BODY)
     assert r.status_code == 501
 
@@ -207,7 +207,7 @@ def _wait_scout_job(job_id: str, timeout: float = 5.0) -> dict:
 
 
 def test_scout_stop_cancels_a_prepared_readout(fake_player, monkeypatch):
-    monkeypatch.setattr(server, "_speech_audio", lambda req: make_wav(0.05))
+    monkeypatch.setattr(server, "_speech_audio", lambda req, canceled=None: make_wav(0.05))
     client = TestClient(server.app)
     assert client.post("/speak/scout/prepare", json={
         "id": "job-cancel",
@@ -238,7 +238,7 @@ def test_scout_stop_while_play_waits_for_synthesis(fake_player, monkeypatch):
     started = threading.Event()
     release = threading.Event()
 
-    def slow(req):
+    def slow(req, canceled=None):
         started.set()
         assert release.wait(timeout=5)
         return make_wav(0.05)
@@ -272,9 +272,77 @@ def test_scout_prepare_skips_synthesis_when_canceled(monkeypatch):
     calls = []
     monkeypatch.setattr(
         server, "_speech_audio",
-        lambda req: calls.append(req.label) or make_wav(0.05),
+        lambda req, canceled=None: calls.append(req.label) or make_wav(0.05),
     )
     job = {"done": threading.Event(), "wav": None, "canceled": True}
     server._prepare_scout_speech(job, [server.ScoutSpeechItem(label="a", text="x")])
     assert calls == []
     assert job["done"].is_set()
+
+
+def test_scout_prepare_cancels_an_older_pending_job(fake_player, monkeypatch):
+    """次の測定の用意が来たら、前の用意済み・用意中のジョブは捨てる。"""
+    monkeypatch.setattr(
+        server, "_speech_audio", lambda req, canceled=None: make_wav(0.05),
+    )
+    client = TestClient(server.app)
+    assert client.post("/speak/scout/prepare", json={
+        "id": "job-older",
+        "items": [{"label": "scout-react-1-1", "text": "フン...雑魚め..."}],
+    }).status_code == 200
+    _wait_scout_job("job-older")
+
+    assert client.post("/speak/scout/prepare", json={
+        "id": "job-latest",
+        "items": [{"label": "scout-react-1-1", "text": "フン...雑魚め..."}],
+    }).status_code == 200
+    _wait_scout_job("job-latest")
+
+    assert client.post("/speak/scout/play", json={"id": "job-older"}).json() == {
+        "played": False,
+    }
+    assert fake_player.started == []
+    assert client.post("/speak/scout/play", json={"id": "job-latest"}).json() == {
+        "played": True,
+    }
+    assert len(fake_player.started) == 1
+
+
+def test_number_speech_skips_synthesis_if_canceled_while_waiting(monkeypatch):
+    """合成の順番待ちの間に止められた古い測定は、VOICEVOX を呼ばずに抜ける。"""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Gate:
+        def __enter__(self):
+            entered.set()
+            assert release.wait(timeout=5)
+
+        def __exit__(self, *exc):
+            return False
+
+    calls = []
+    monkeypatch.setattr(server, "_number_speak_slots", Gate())
+    monkeypatch.setattr(
+        server.tts, "synthesize",
+        lambda text: calls.append(text) or make_wav(0.05),
+    )
+    canceled = threading.Event()
+    err = {}
+
+    def run():
+        req = server.SpeakRequest(label="scout-number", text="戦闘力……五", store=False)
+        try:
+            server._speech_audio(req, canceled=canceled.is_set)
+        except BaseException as e:  # noqa: BLE001 - 抜け方の種類を試験で見る
+            err["exc"] = e
+
+    t = threading.Thread(target=run)
+    t.start()
+    assert entered.wait(timeout=5)
+    canceled.set()
+    release.set()
+    t.join(timeout=5)
+
+    assert isinstance(err.get("exc"), server._SpeechCanceled)
+    assert calls == []

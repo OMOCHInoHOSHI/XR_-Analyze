@@ -580,7 +580,12 @@ class SpeakRequest(BaseModel):
 
 
 # store=False (測定値の読み上げ) の同時合成数の上限。
+# 古いジョブは合成前に止めれば枠を塞がない (下の _SpeechCanceled を参照)。
 _number_speak_slots = threading.Semaphore(2)
+
+
+class _SpeechCanceled(Exception):
+    """止められた測定の読み上げ。合成を始めずに _prepare_scout_speech から抜ける。"""
 
 
 # 読み上げをこの PC のスピーカーで鳴らす係 (理由: docs/adr/0051-server-side-speech-playback.md)。
@@ -651,7 +656,12 @@ def _prepare_scout_speech(job: dict, items: list[ScoutSpeechItem]) -> None:
             if job["canceled"]:
                 return
             try:
-                parts.append(_speech_audio(SpeakRequest(label=it.label, text=it.text, store=it.store)))
+                parts.append(_speech_audio(
+                    SpeakRequest(label=it.label, text=it.text, store=it.store),
+                    canceled=lambda: job["canceled"],
+                ))
+            except _SpeechCanceled:
+                return
             except HTTPException:
                 continue
         if parts:
@@ -675,9 +685,14 @@ def speak_scout_prepare(req: ScoutSpeechPrepare, request: Request):
         raise HTTPException(status_code=400, detail="読み上げる文がありません")
     job = {"done": threading.Event(), "wav": None, "canceled": False}
     with _scout_speech_lock:
+        # 測定は1つずつ。新しい用意が来たら、前の用意中・用意済みのジョブは
+        # 捨てる (VOICEVOX の合成待ちに古い数値が並ばないようにする)。
+        for old in _scout_speech_jobs.values():
+            old["canceled"] = True
         _scout_speech_jobs[req.id] = job
         while len(_scout_speech_jobs) > _SCOUT_SPEECH_KEEP:
-            _scout_speech_jobs.popitem(last=False)
+            _, old = _scout_speech_jobs.popitem(last=False)
+            old["canceled"] = True
     threading.Thread(target=_prepare_scout_speech, args=(job, req.items), daemon=True).start()
     return {"status": "ok"}
 
@@ -732,7 +747,7 @@ def speak_stop(request: Request, req: ScoutSpeechStop | None = None):
     return {"status": "ok"}
 
 
-def _speech_audio(req: SpeakRequest) -> bytes:
+def _speech_audio(req: SpeakRequest, canceled=None) -> bytes:
     """
     鑑定文を読み上げた音声(WAV)を用意する (/speak と /speak/play の共通部分)。
 
@@ -752,7 +767,12 @@ def _speech_audio(req: SpeakRequest) -> bytes:
     docs/adr/0052-power-level-scouter-mode.md)。この場合はメモリLRU・ディスク
     キャッシュ・先読みジョブのいずれも読まず・書かず、毎回その場で合成して
     そのまま返す。
+
+    canceled は止められた測定の読み上げを表す判定 (呼び出し側が用意)。合成の
+    順番待ちの間に止められたら _SpeechCanceled で抜け、無駄な合成をしない。
     """
+    if canceled is not None and canceled():
+        raise _SpeechCanceled()
     if not req.store:
         # 測定値は再訪しない (毎回抽選し直す) ため、キャッシュは一度も引かない。
         # 先読みジョブは鑑定文単位の仕組みなので、数値の本文では待たない。
@@ -762,6 +782,9 @@ def _speech_audio(req: SpeakRequest) -> bytes:
         try:
             # 同時合成数を絞り、素早い再ターゲットで VOICEVOX が詰まるのを防ぐ。
             with _number_speak_slots:
+                # 順番待ちの間に止められた古い測定は、ここで合成せずに抜ける。
+                if canceled is not None and canceled():
+                    raise _SpeechCanceled()
                 data = tts.synthesize(text)
         except tts.TTSUnavailable as e:
             raise HTTPException(status_code=503, detail=str(e)) from e
